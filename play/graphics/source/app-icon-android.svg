@@ -11,5 +11,5 @@
   <circle cx="256" cy="256" r="166" fill="#050506" fill-opacity=".5"/>
   <g clip-path="url(#lensClip)" filter="url(#refract)" fill="#208F87" opacity=".68"><rect x="145" y="147" width="222" height="40" rx="14"/><rect x="145" y="236" width="222" height="40" rx="14"/><rect x="145" y="325" width="222" height="40" rx="14"/></g>
   <circle cx="256" cy="256" r="166" fill="url(#lens)" stroke="#F3EFFF" stroke-opacity=".12" stroke-width="2"/>
-  <path d="M226 190C220 186 214 190 214 198V314C214 322 220 326 226 322L332 261C339 257 339 251 332 247Z" fill="#B8B4C2" fill-opacity=".66"/>
+  <path d="M226 190C220 186 214 190 214 198V314C214 322 220 326 226 322L332 261C339 257 339 251 332 247Z" fill="#F4F1F7" fill-opacity=".94"/>
 </svg>

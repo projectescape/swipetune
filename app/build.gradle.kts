@@ -15,6 +15,17 @@ val hasUploadSigning = listOf(
     uploadKeyPassword,
 ).all { !it.isNullOrBlank() }
 
+val acoustIdClient = providers.gradleProperty("acoustIdClient")
+val previewAcoustIdClient = acoustIdClient.orElse(
+    providers.fileContents(rootProject.layout.projectDirectory.file(".acoustid-client")).asText
+)
+
+fun Provider<String>.acoustIdLiteral(): String {
+    val key = orElse("").get().trim()
+    require(key.matches(Regex("[A-Za-z0-9_-]*"))) { "Invalid AcoustID application key" }
+    return "\"$key\""
+}
+
 android {
     namespace = "dev.swipetune.app"
     compileSdk = 37
@@ -23,8 +34,12 @@ android {
         applicationId = "dev.swipetune.app"
         minSdk = 29
         targetSdk = 37
-        versionCode = 7
+        versionCode = 8
         versionName = "0.7.0"
+        val spotifyClientId = providers.gradleProperty("spotifyClientId")
+            .orElse("e83c9c43ebba45c59a163b787483be8c").get()
+        require(spotifyClientId.matches(Regex("[a-fA-F0-9]{32}"))) { "Invalid Spotify Client ID" }
+        buildConfigField("String", "SPOTIFY_CLIENT_ID", "\"$spotifyClientId\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -55,8 +70,22 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".debug"
+            buildConfigField("String", "ACOUSTID_CLIENT", previewAcoustIdClient.acoustIdLiteral())
+        }
         getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            buildConfigField("String", "ACOUSTID_CLIENT", acoustIdClient.acoustIdLiteral())
             signingConfig = signingConfigs.findByName("release")
+        }
+        create("benchmark") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".benchmark"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
         }
     }
 }
@@ -75,6 +104,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-service:2.11.0")
+    implementation("io.github.kyant0:taglib:1.0.6")
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-session:1.11.1")
@@ -91,6 +121,8 @@ dependencies {
     implementation("androidx.glance:glance-appwidget:1.1.1")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
@@ -100,3 +132,17 @@ ksp {
     arg("room.generateKotlin", "true")
 }
 
+
+val nativeAudioDir = layout.buildDirectory.dir("generated/audio/jni")
+val androidSdk = androidComponents.sdkComponents.sdkDirectory
+val buildFingerprint by tasks.registering(Exec::class) {
+    val script = rootProject.file("scripts/build-fingerprint.sh")
+    val ndk = "29.0.14206865"
+    inputs.property("ndk", ndk)
+    inputs.file(script)
+    inputs.files(rootProject.fileTree("native/fingerprint") { include("Cargo.*", "src/**") })
+    outputs.dir(nativeAudioDir)
+    commandLine("bash", script, androidSdk.get().asFile, nativeAudioDir.get().asFile, ndk)
+}
+android.sourceSets.getByName("main").jniLibs.srcDir(nativeAudioDir.get().asFile)
+tasks.matching { it.name.endsWith("JniLibFolders") }.configureEach { dependsOn(buildFingerprint) }

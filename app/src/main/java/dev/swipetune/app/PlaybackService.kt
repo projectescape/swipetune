@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.glance.appwidget.updateAll
 import kotlin.math.pow
 
@@ -45,10 +46,14 @@ class PlaybackService : MediaLibraryService() {
     private var replayGainVolume = 1f
     private val handler = Handler(Looper.getMainLooper())
     private var persistJob: kotlinx.coroutines.Job? = null
+    private var queueDirty = false
+    private var widgetItem: MediaItem? = null
+    private var fadeSeconds = 0
     private val persistPlayback = Runnable { persistPlaybackAsync() }
     private val persistPosition = object : Runnable {
         override fun run() {
-            persistPlaybackAsync()
+            val player = mediaSession?.player?.takeIf { it.isPlaying } ?: return
+            if (!queueDirty) playbackStore.checkpoint(player)
             handler.postDelayed(this, 5_000)
         }
     }
@@ -73,7 +78,9 @@ class PlaybackService : MediaLibraryService() {
         featureStore = PlaybackPreferencesStore(this)
         libraryDao = SwipeTuneDatabase.get(this).libraryDao()
         val snapshot = playbackStore.load()
-        applyOffloadPreferences(player, featureStore.load())
+        val preferences = featureStore.load()
+        fadeSeconds = preferences.crossfadeSeconds
+        applyOffloadPreferences(player, preferences)
         if (snapshot.items.isNotEmpty()) {
             player.setMediaItems(snapshot.items, snapshot.currentIndex, snapshot.positionMs)
             player.shuffleModeEnabled = snapshot.shuffleEnabled
@@ -81,13 +88,22 @@ class PlaybackService : MediaLibraryService() {
             player.prepare()
         }
         player.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                if (reason == androidx.media3.common.Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                    queueDirty = true
+                    persistJob?.cancel()
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                handler.removeCallbacks(persistPosition)
                 if (isPlaying) {
+                    handler.postDelayed(persistPosition, 5_000)
                     if (historyTrackUri == null) beginHistory(player.currentMediaItem?.mediaId)
                     historyPlayingSinceMs = System.currentTimeMillis()
                     audioEffects.apply(player.audioSessionId, featureStore.load())
                     scheduleSleepTimer()
-                    handler.post(playbackFade)
+                    if (fadeSeconds > 0) handler.post(playbackFade)
                 } else {
                     accumulateHistoryTime()
                     handler.removeCallbacks(playbackFade)
@@ -149,7 +165,7 @@ class PlaybackService : MediaLibraryService() {
         mediaSession = MediaLibrarySession.Builder(this, player, LibraryCallback())
             .setSessionActivity(sessionActivity)
             .build()
-        handler.postDelayed(persistPosition, 5_000)
+        widgetItem = player.currentMediaItem
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaSession
@@ -167,6 +183,10 @@ class PlaybackService : MediaLibraryService() {
                 val preferences = featureStore.load()
                 audioEffects.apply(player.audioSessionId, preferences)
                 applyOffloadPreferences(player, preferences)
+                fadeSeconds = preferences.crossfadeSeconds
+                handler.removeCallbacks(playbackFade)
+                if (fadeSeconds > 0 && player.isPlaying) handler.post(playbackFade)
+                else player.volume = replayGainVolume
                 if (!preferences.replayGainEnabled) {
                     replayGainVolume = 1f
                     player.volume = 1f
@@ -189,7 +209,9 @@ class PlaybackService : MediaLibraryService() {
         handler.removeCallbacks(playbackFade)
         finishHistory(completed = false)
         mediaSession?.run {
-            playbackStore.save(playbackStore.capture(player))
+            persistJob?.cancel()
+            if (queueDirty) playbackStore.publish(playbackStore.encode(playbackStore.capture(player)))
+            else playbackStore.checkpoint(player)
             player.release()
             release()
         }
@@ -200,12 +222,30 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun persistPlaybackAsync() {
-        val snapshot = mediaSession?.player?.let(playbackStore::capture) ?: return
-        persistJob?.cancel()
-        persistJob = serviceScope.launch {
-            playbackStore.save(snapshot)
-            PlaybackWidget().updateAll(this@PlaybackService)
+        val player = mediaSession?.player ?: return
+        if (!queueDirty) {
+            playbackStore.checkpoint(player)
+            updateWidget(player.currentMediaItem)
+            return
         }
+        if (persistJob?.isActive == true) return
+        val snapshot = playbackStore.capture(player)
+        persistJob = serviceScope.launch {
+            val encoded = playbackStore.encode(snapshot)
+            // A playlist edit cancels this job before it can publish obsolete items.
+            withContext(Dispatchers.Main.immediate) {
+                playbackStore.publish(encoded)
+                queueDirty = false
+                playbackStore.checkpoint(player)
+                updateWidget(player.currentMediaItem)
+            }
+        }
+    }
+
+    private fun updateWidget(item: MediaItem?) {
+        if (widgetItem == item) return
+        widgetItem = item
+        serviceScope.launch { PlaybackWidget().updateAll(this@PlaybackService) }
     }
 
     private inner class LibraryCallback : MediaLibrarySession.Callback {
@@ -310,6 +350,7 @@ class PlaybackService : MediaLibraryService() {
                 .setTitle(track.title)
                 .setArtist(track.artistDisplay)
                 .setAlbumTitle(track.albumTitle)
+                .setDiscNumber(track.discNumber.takeIf { it > 0 })
                 .setTrackNumber(track.trackNumber.takeIf { it > 0 })
                 .setIsBrowsable(false)
                 .setIsPlayable(true)
@@ -380,7 +421,7 @@ class PlaybackService : MediaLibraryService() {
     private val playbackFade = object : Runnable {
         override fun run() {
             val player = mediaSession?.player ?: return
-            val seconds = featureStore.load().crossfadeSeconds
+            val seconds = fadeSeconds
             val remaining = player.duration - player.currentPosition
             val windowMs = seconds * 1000L
             player.volume = if (seconds > 0 && remaining in 1..windowMs) {

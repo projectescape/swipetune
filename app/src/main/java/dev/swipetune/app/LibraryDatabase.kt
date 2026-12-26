@@ -160,6 +160,9 @@ data class HistorySummary(val trackUri: String, val lastPlayedMs: Long, val play
 
 @Dao
 interface LibraryDao {
+    @Query("UPDATE tracks SET title = :title, titleSort = :sort, artistDisplay = :artist, albumTitle = :album, albumKey = :albumKey, trackNumber = :track, discNumber = :disc WHERE uri = :uri")
+    suspend fun updateSong(uri: String, title: String, sort: String, artist: String, album: String, albumKey: String, track: Int, disc: Int)
+
     @Query("SELECT * FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') ORDER BY titleSort, uri")
     fun observeTracks(): Flow<List<TrackEntity>>
 
@@ -169,10 +172,10 @@ interface LibraryDao {
     @Query("SELECT * FROM tracks WHERE uri = :uri AND missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') LIMIT 1")
     suspend fun track(uri: String): TrackEntity?
 
-    @Query("SELECT * FROM tracks WHERE albumKey = :albumKey AND missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') ORDER BY discNumber, trackNumber, titleSort")
+    @Query("SELECT * FROM tracks WHERE albumKey = :albumKey AND missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') ORDER BY trackNumber <= 0, MAX(1, discNumber), trackNumber, titleSort")
     fun observeAlbumTracks(albumKey: String): Flow<List<TrackEntity>>
 
-    @Query("SELECT * FROM tracks WHERE albumKey = :albumKey AND missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') ORDER BY discNumber, trackNumber, titleSort")
+    @Query("SELECT * FROM tracks WHERE albumKey = :albumKey AND missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') ORDER BY trackNumber <= 0, MAX(1, discNumber), trackNumber, titleSort")
     suspend fun albumTracks(albumKey: String): List<TrackEntity>
 
     @Query("SELECT * FROM tracks WHERE artistDisplay = :artist AND missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') ORDER BY albumTitle COLLATE NOCASE, discNumber, trackNumber, titleSort")
@@ -219,8 +222,11 @@ interface LibraryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putTrackGenres(items: List<TrackGenreCrossRef>)
     @Upsert suspend fun putRoot(root: ScanRootEntity)
 
-    @Query("UPDATE tracks SET missing = 1 WHERE source = :source AND lastIndexedMs < :scanStartedMs")
-    suspend fun markStaleMissing(source: String, scanStartedMs: Long)
+    @Query("SELECT * FROM tracks WHERE source = :source AND missing = 0")
+    suspend fun indexedTracks(source: String): List<TrackEntity>
+
+    @Query("UPDATE tracks SET missing = 1 WHERE source = :source AND uri IN (:uris)")
+    suspend fun markMissing(source: String, uris: List<String>)
 
     @Query("DELETE FROM track_artists WHERE trackUri IN (:uris)")
     suspend fun clearTrackArtists(uris: List<String>)
@@ -249,6 +255,11 @@ interface LibraryDao {
     @Query("SELECT * FROM app_markers WHERE `key` = :key LIMIT 1")
     suspend fun marker(key: String): AppMarkerEntity?
     @Upsert suspend fun putMarker(marker: AppMarkerEntity)
+    @Query("SELECT `key` FROM app_markers WHERE `key` LIKE 'keep-pair/%'")
+    suspend fun keptPairs(): List<String>
+    @Query("DELETE FROM app_markers WHERE `key` LIKE 'keep-pair/%'")
+    suspend fun resetKeptPairs()
+
 }
 
 @Database(
@@ -315,6 +326,7 @@ internal fun SongRef.toEntity(source: String, indexedAt: Long): TrackEntity = Tr
     genreDisplay = genre,
     durationMs = durationMs,
     trackNumber = trackNumber,
+    discNumber = discNumber,
     lastIndexedMs = indexedAt,
 )
 
@@ -328,4 +340,5 @@ internal fun TrackEntity.toSongRef(): SongRef = SongRef(
     genre = genreDisplay.ifBlank { "Uncategorized" },
     durationMs = durationMs,
     trackNumber = trackNumber,
+    discNumber = discNumber,
 )

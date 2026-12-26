@@ -1,0 +1,16 @@
+[package]
+name = "swipetune_audio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21.1"
+rusty-chromaprint = "=0.3.0"
+
+[profile.release]
+strip = true
+opt-level = 2

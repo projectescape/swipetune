@@ -1,6 +1,8 @@
 .gradle/
+.kotlin/
 .idea/
 local.properties
+/.acoustid-client
 **/build/
 *.iml
 .DS_Store
@@ -21,3 +23,4 @@ skills-lock.json
 /play/PUBLIC_REVIEW.md
 /docs/internal/openscreen-demo-plan.md
 
+/native/fingerprint/target/

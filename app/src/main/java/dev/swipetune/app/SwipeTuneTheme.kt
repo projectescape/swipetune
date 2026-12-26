@@ -16,6 +16,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -26,16 +27,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
-/* Hallmark · pre-emit critique: P5 H5 E4 S5 R4 V5
- * macrostructure: Workbench · tone: atmospheric-playful · anchor hue: dynamic
- * contrast: pass (Material color roles) · mobile: pass (320 / 375 / 414 / 768)
- */
-
 internal object SwipeTuneTokens {
-    val Keep = Color(0xFF82D5A2)
-    val KeepContainer = Color(0xFF153B2B)
-    val Reject = Color(0xFFFFB3B3)
-    val RejectContainer = Color(0xFF501F29)
+    private val dark: Boolean @Composable get() = androidx.compose.material3.MaterialTheme.colorScheme.surface.luminance() < .5f
+    val Keep: Color @Composable get() = if (dark) Color(0xFF9AE6BE) else Color(0xFF105138)
+    val KeepContainer: Color @Composable get() = if (dark) Color(0xFF193B30) else Color(0xFFD3F5E5)
+    val Reject: Color @Composable get() = if (dark) Color(0xFFFFBBC1) else Color(0xFF842436)
+    val RejectContainer: Color @Composable get() = if (dark) Color(0xFF48252F) else Color(0xFFFFE1E4)
 }
 
 private val FallbackDarkColors = darkColorScheme(

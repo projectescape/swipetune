@@ -33,6 +33,6 @@ EXPRESSIVE AND PERSONAL
 • Display-cutout-safe edge-to-edge layouts
 
 PRIVATE BY DESIGN
-SwipeTune has no ads, analytics, accounts, developer-operated servers, or tracking. Your library and listening metadata stay under your control.
+SwipeTune has no ads, analytics, developer-operated accounts or servers, or tracking. Local playback works without signing in. Optional Spotify tools require your explicit Spotify authorization; your login tokens stay encrypted on your device. Spotify integration is currently restricted to allowlisted development accounts.
 
 SwipeTune is free and open-source software licensed under GNU GPLv3.

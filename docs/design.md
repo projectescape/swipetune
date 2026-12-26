@@ -8,7 +8,7 @@ A locked design system for the Android app. UI work reads this file before imple
 
 - Genre: playful-atmospheric.
 - Audience: people listening to and curating a local Android music collection.
-- Primary job: play the complete device library reliably. Review is an optional curation tool entered deliberately from Settings.
+- Play the complete device library reliably. Review is an optional tool available through Settings and the empty Accepted and Rejected playlists.
 - Voice: warm, concise, lightly mischievous. Never cute at the cost of clarity.
 
 ## App structure
@@ -20,6 +20,10 @@ The app uses a listening-workbench structure:
 - Settings owns appearance, library sources and maintenance, playback preferences, Review launch/scope/history, and app information.
 - Review is a purpose-built, explicitly launched flow with its own playback queue and undo history. It can target all unreviewed music or one indexed folder.
 - A persistent mini-player floats above the system navigation inset whenever a track is loaded.
+- The cover connects the mini-player to Now Playing. Tap or drag up to expand it, and use Back or drag down to return. Drag the progress bar to seek. A horizontal swipe on the cover changes tracks, even after the first three seconds. The Previous button retains its restart behavior.
+- From Now Playing, tap the artist or choose View album. Both sheets show the full visible collection, preserve the library search and close when a track starts. Queue and Lyrics retain transport controls.
+- Review results and the two built-in playlists use the same song list. Accepted leads to adding tracks locally or confirming recordings in Spotify. Rejected offers restore and confirmed deletion.
+- Spotify is available from Playlists and Settings. Matching asks for a recording before saving to Liked Songs. Matched songs is a local sorting source containing only confirmed recordings for currently accepted tracks. Listen later preserves destination choices across sessions. Neither staging nor opening a collection edits Spotify.
 - Tapping the mini-player opens one immersive full player shared by every destination.
 
 Search, sort, queue, collection details, Review, and review-decision management are contextual layers rather than permanent top-level tabs. Accepted and rejected decisions persist across app and Review restarts. Rejected tracks never appear in the normal library unless their decision is cleared; accepted tracks remain available normally.
@@ -120,5 +124,5 @@ SwipeTune should match that perceived responsiveness while retaining its own fro
 
 ## Scope boundary
 
-The complete local-player target includes service-owned playback and Android media controls; a Room-backed MediaStore/SAF library; detailed collections; advanced queue and playlists; Review mode; lyrics, sleep timer, equalizer, ReplayGain and transition controls; batch library actions; history and statistics; explicit export/import plus Android cloud backup; widgets; Android Auto; and deep appearance/motion customization. Remote streaming services remain out of scope. No module appears as inert UI before its working vertical slice is wired.
+The complete local-player target includes service-owned playback and Android media controls; a Room-backed MediaStore/SAF library; detailed collections; advanced queue and playlists; Review mode; lyrics, sleep timer, equalizer, ReplayGain and transition controls; batch library actions; history and statistics; explicit export/import plus Android cloud backup; widgets; Android Auto; and deep appearance/motion customization. Optional Spotify curation lives under Settings: source selection, destination selection, and a resumable card workbench. Spotify owns remote playback through its app/Connect; local audio stays in the existing media service. No module appears as inert UI before its working vertical slice is wired.
 

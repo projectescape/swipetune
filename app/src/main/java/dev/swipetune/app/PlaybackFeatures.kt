@@ -36,7 +36,7 @@ class PlaybackPreferencesStore(context: Context) {
         sleepDeadlineMs = preferences.getLong("sleep_deadline", 0),
     )
 
-    fun save(value: PlaybackPreferences) = preferences.edit(commit = true) {
+    fun save(value: PlaybackPreferences) = preferences.edit {
         putBoolean("eq_enabled", value.equalizerEnabled)
         putInt("eq_preset", value.equalizerPreset.toInt())
         putInt("bass", value.bassBoost.toInt())

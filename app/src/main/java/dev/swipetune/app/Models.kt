@@ -12,6 +12,8 @@ data class SongRef(
     val genre: String = "Uncategorized",
     val durationMs: Long = 0,
     val trackNumber: Int = 0,
+    val discNumber: Int = 0,
+    val edit: SongEdit? = null,
 )
 
 data class TrackMetadata(
@@ -22,6 +24,8 @@ data class TrackMetadata(
 )
 
 enum class ReviewDecision { KEPT, REJECTED }
+
+enum class AlbumSort { TRACK, TRACK_DESC, TITLE, ARTIST }
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
@@ -57,6 +61,7 @@ data class PersistedState(
     val artworkAtmosphere: Boolean = true,
     val expressiveMotion: Boolean = true,
     val compactLibraryRows: Boolean = false,
+    val albumSort: AlbumSort = AlbumSort.TRACK,
 )
 
 data class AppUiState(
@@ -74,9 +79,9 @@ data class AppUiState(
     val nowPlayingUri: String? = null,
     val metadata: TrackMetadata? = null,
     val isPlaying: Boolean = false,
-    val positionMs: Long = 0,
+    val queueIndex: Int = -1,
+    val canUndoQueue: Boolean = false,
     val durationMs: Long = 0,
-    val artworkByUri: Map<String, Bitmap> = emptyMap(),
     val favorites: Set<String> = emptySet(),
     val playlists: List<UserPlaylist> = emptyList(),
     val playbackQueue: List<String> = emptyList(),
@@ -87,29 +92,23 @@ data class AppUiState(
     val artworkAtmosphere: Boolean = true,
     val expressiveMotion: Boolean = true,
     val compactLibraryRows: Boolean = false,
+    val albumSort: AlbumSort = AlbumSort.TRACK,
     val playbackPreferences: PlaybackPreferences = PlaybackPreferences(),
     val recentHistory: List<HistorySummary> = emptyList(),
     val lyrics: List<LyricLine> = emptyList(),
     val selectedSongUris: Set<String> = emptySet(),
-    val duplicateGroups: List<DuplicateGroup> = emptyList(),
 ) {
-    val visibleSongs: List<SongRef>
-        get() = songs.filter { decisions[it.uri] != ReviewDecision.REJECTED }
+    val visibleSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.filter { decisions[it.uri] != ReviewDecision.REJECTED } }
 
-    val rejectedSongs: List<SongRef>
-        get() = songs.filter { decisions[it.uri] == ReviewDecision.REJECTED }
+    val rejectedSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.filter { decisions[it.uri] == ReviewDecision.REJECTED } }
 
-    val acceptedSongs: List<SongRef>
-        get() = songs.filter { decisions[it.uri] == ReviewDecision.KEPT }
+    val acceptedSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.filter { decisions[it.uri] == ReviewDecision.KEPT } }
 
-    val currentSwipeSong: SongRef?
-        get() = swipeOrder.getOrNull(swipeCursor)?.let { uri -> songs.firstOrNull { it.uri == uri } }
+    val currentSwipeSong: SongRef? by lazy(LazyThreadSafetyMode.PUBLICATION) { swipeOrder.getOrNull(swipeCursor)?.let { uri -> songs.firstOrNull { it.uri == uri } } }
 
     val reviewedCount: Int get() = decisions.size
 
-    val nowPlayingSong: SongRef?
-        get() = songs.firstOrNull { it.uri == nowPlayingUri }
+    val nowPlayingSong: SongRef? by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.firstOrNull { it.uri == nowPlayingUri } }
 
     fun isFavorite(song: SongRef): Boolean = song.uri in favorites
 }
-

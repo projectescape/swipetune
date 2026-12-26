@@ -20,10 +20,12 @@ class LibraryIndexer(
         )
     }
 
-    suspend fun indexMediaStoreIfPermitted(): List<SongRef> {
+    suspend fun indexMediaStoreIfPermitted(transform: (SongRef) -> SongRef? = { it }): List<SongRef> {
         if (!hasMediaPermission()) return emptyList()
         val started = System.currentTimeMillis()
-        val songs = queryMediaStore(started)
+        val songs = queryMediaStore(started).mapNotNull { row ->
+            transform(row.song)?.let { row.copy(song = it) }
+        }
         index(MEDIA_STORE_SOURCE, songs.map(IndexedTrack::song), started, songs)
         database.libraryDao().putRoot(
             ScanRootEntity(MEDIA_STORE_ROOT, "Device audio", "media_store", lastScanMs = System.currentTimeMillis()),
@@ -38,37 +40,35 @@ class LibraryIndexer(
         enriched: List<IndexedTrack> = emptyList(),
     ) {
         val enrichedByUri = enriched.associateBy { it.song.uri }
+        val tracks = songs.map { song ->
+            val detail = enrichedByUri[song.uri]
+            song.toEntity(source, scanStartedMs).copy(
+                folderPath = detail?.folderPath ?: song.folderName,
+                sizeBytes = detail?.sizeBytes ?: 0,
+                dateModifiedMs = detail?.dateModifiedMs ?: 0,
+                mediaStoreId = detail?.mediaStoreId,
+                albumKey = albumKey(song.album, song.artist),
+                artworkKey = detail?.mediaStoreId?.let { "mediastore:$it" },
+            )
+        }
         database.withTransaction {
             val dao = database.libraryDao()
-            val tracks = songs.map { song ->
-                val detail = enrichedByUri[song.uri]
-                song.toEntity(source, scanStartedMs).copy(
-                    folderPath = detail?.folderPath ?: song.folderName,
-                    sizeBytes = detail?.sizeBytes ?: 0,
-                    dateModifiedMs = detail?.dateModifiedMs ?: 0,
-                    mediaStoreId = detail?.mediaStoreId,
-                    albumKey = albumKey(song.album, song.artist),
-                    artworkKey = detail?.mediaStoreId?.let { "mediastore:$it" },
-                )
-            }
-            if (tracks.isNotEmpty()) dao.upsertTracks(tracks)
-            val artists = songs.flatMap { splitArtists(it.artist) }.distinctBy(::normalKey)
+            val delta = indexChanges(dao.indexedTracks(source), tracks)
+            delta.missing.chunked(SQL_BATCH).forEach { dao.markMissing(source, it) }
+            if (delta.changed.isEmpty()) return@withTransaction
+            dao.upsertTracks(delta.changed)
+            val credits = delta.changed.associate { it.uri to splitArtists(it.artistDisplay) }
+            val artists = credits.values.flatten().distinctBy(::normalKey)
                 .map { ArtistEntity(normalKey(it), it, it.lowercase()) }
-            val albums = songs.distinctBy { albumKey(it.album, it.artist) }.map {
-                AlbumEntity(albumKey(it.album, it.artist), it.album, it.album.lowercase(), it.artist)
+            val albums = delta.changed.distinctBy { it.albumKey }.map {
+                AlbumEntity(it.albumKey, it.albumTitle, it.albumTitle.lowercase(), it.artistDisplay)
             }
-            if (artists.isNotEmpty()) dao.upsertArtists(artists)
-            if (albums.isNotEmpty()) dao.upsertAlbums(albums)
-            val uris = songs.map(SongRef::uri)
-            if (uris.isNotEmpty()) {
-                dao.clearTrackArtists(uris)
-                dao.putTrackArtists(songs.flatMap { song ->
-                    splitArtists(song.artist).mapIndexed { position, artist ->
-                        TrackArtistCrossRef(song.uri, normalKey(artist), position)
-                    }
-                })
-            }
-            dao.markStaleMissing(source, scanStartedMs)
+            dao.upsertArtists(artists)
+            dao.upsertAlbums(albums)
+            credits.keys.chunked(SQL_BATCH).forEach { dao.clearTrackArtists(it) }
+            dao.putTrackArtists(credits.flatMap { (uri, names) ->
+                names.mapIndexed { position, artist -> TrackArtistCrossRef(uri, normalKey(artist), position) }
+            })
         }
     }
 
@@ -86,14 +86,25 @@ class LibraryIndexer(
             MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.DATE_MODIFIED,
         )
-        return buildList {
-            context.contentResolver.query(
+        // Prefer separate tags when supported. Keep the packed TRACK fallback for older providers.
+        fun query(columns: Array<String>) = context.contentResolver.query(
                 collection,
-                projection,
+                columns,
                 "${MediaStore.Audio.Media.IS_MUSIC} != 0",
                 null,
                 "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE",
-            )?.use { cursor ->
+            )
+        val result = if (Build.VERSION.SDK_INT >= 30) {
+            val withGenre = projection + MediaStore.Audio.Media.GENRE
+            try {
+                query(withGenre + MediaStore.Audio.Media.CD_TRACK_NUMBER + MediaStore.Audio.Media.DISC_NUMBER)
+            } catch (_: IllegalArgumentException) {
+                try { query(withGenre) } catch (_: IllegalArgumentException) { query(projection) }
+            }
+        } else query(projection)
+        return buildList {
+            checkNotNull(result) { "Music is temporarily unavailable. Try scanning again." }.use { cursor ->
+                val genreIndex = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Audio.Media.GENRE) else -1
                 val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val fileIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
                 val titleIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
@@ -101,6 +112,8 @@ class LibraryIndexer(
                 val albumIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
                 val durationIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                 val trackIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+                val cdIndex = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Audio.Media.CD_TRACK_NUMBER) else -1
+                val discIndex = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Audio.Media.DISC_NUMBER) else -1
                 val pathIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.RELATIVE_PATH)
                 val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
                 val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
@@ -108,15 +121,23 @@ class LibraryIndexer(
                     val id = cursor.getLong(idIndex)
                     val path = cursor.getString(pathIndex).orEmpty().trimEnd('/')
                     val fileName = cursor.getString(fileIndex) ?: "Unknown track"
+                    val (trackNumber, discNumber) = albumPosition(
+                        cursor.getInt(trackIndex),
+                        cdIndex.takeIf { it >= 0 }?.let(cursor::getString),
+                        discIndex.takeIf { it >= 0 }?.let(cursor::getString),
+                    )
                     val song = SongRef(
                         uri = ContentUris.withAppendedId(collection, id).toString(),
                         fileName = fileName,
                         title = cursor.getString(titleIndex)?.takeIf(String::isNotBlank) ?: fileName.substringBeforeLast('.'),
                         artist = cursor.getString(artistIndex)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Unknown artist",
                         album = cursor.getString(albumIndex)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Unknown album",
+                        genre = genreIndex.takeIf { it >= 0 }?.let(cursor::getString)?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "<unknown>" } ?: "Uncategorized",
                         folderName = path.substringAfterLast('/').ifBlank { "Music" },
                         durationMs = cursor.getLong(durationIndex),
-                        trackNumber = cursor.getInt(trackIndex) % 1000,
+                        trackNumber = trackNumber,
+                        discNumber = discNumber,
                     )
                     add(
                         IndexedTrack(
@@ -139,7 +160,7 @@ class LibraryIndexer(
     }
 
     private fun splitArtists(display: String): List<String> = display
-        .split(Regex("\\s*(?:;|,|&| feat\\.? | featuring )\\s*", RegexOption.IGNORE_CASE))
+        .split(ARTIST_SEPARATOR)
         .map(String::trim)
         .filter(String::isNotBlank)
         .ifEmpty { listOf("Unknown artist") }
@@ -157,7 +178,21 @@ class LibraryIndexer(
     )
 
     private companion object {
+        // Older Android SQLite builds only permit 999 bind parameters per statement.
+        const val SQL_BATCH = 900
+        val ARTIST_SEPARATOR = Regex("\\s*(?:;|,|&| feat\\.? | featuring )\\s*", RegexOption.IGNORE_CASE)
         const val MEDIA_STORE_ROOT = "content://media/external/audio/media"
         const val MEDIA_STORE_SOURCE = "media_store"
     }
+}
+
+internal data class IndexChanges(val changed: List<TrackEntity>, val missing: List<String>)
+
+internal fun indexChanges(previous: List<TrackEntity>, incoming: List<TrackEntity>): IndexChanges {
+    val remaining = previous.associateByTo(hashMapOf(), TrackEntity::uri)
+    val changed = incoming.filter { track ->
+        val old = remaining.remove(track.uri)
+        old == null || old.copy(lastIndexedMs = track.lastIndexedMs) != track
+    }
+    return IndexChanges(changed, remaining.keys.toList())
 }

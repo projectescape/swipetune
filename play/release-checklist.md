@@ -14,8 +14,8 @@
 - [x] 64-bit native libraries included
 - [x] ARM64 native libraries use 16 KB ELF alignment
 - [ ] Upload-key backup stored somewhere separate from this Mac
-- [ ] Play App Signing enrollment completed
-- [ ] Signed `0.7.0` AAB uploaded to Internal testing
+- [x] Play App Signing enrollment completed
+- [x] Signed `0.7.0` AAB uploaded to Internal testing
 - [ ] Play pre-launch report reviewed
 
 ## Policy
@@ -43,7 +43,7 @@
 
 ## Testing and production access
 
-- [ ] Internal test completed on Play-delivered build
+- [x] Internal test completed on Play-delivered build
 - [ ] Closed-test opt-in link distributed
 - [ ] At least 12 testers remain opted in continuously for 14 days
 - [ ] Tester feedback recorded and addressed

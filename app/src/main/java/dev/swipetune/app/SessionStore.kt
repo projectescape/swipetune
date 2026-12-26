@@ -35,6 +35,7 @@ class SessionStore(context: Context) {
             dynamicColor = root.optBoolean("dynamicColor", true),
             artworkAtmosphere = root.optBoolean("artworkAtmosphere", true),
             expressiveMotion = root.optBoolean("expressiveMotion", true),
+            albumSort = AlbumSort.entries.firstOrNull { it.name == root.optString("albumSort") } ?: AlbumSort.TRACK,
             compactLibraryRows = root.optBoolean("compactLibraryRows", false),
         )
     }.getOrElse { PersistedState() }
@@ -53,7 +54,9 @@ class SessionStore(context: Context) {
                         put("folderName", song.folderName)
                         put("genre", song.genre)
                         put("durationMs", song.durationMs)
+                        put("discNumber", song.discNumber)
                         put("trackNumber", song.trackNumber)
+                        song.edit?.let { put("edit", it.json()) }
                     })
                 }
             })
@@ -84,6 +87,7 @@ class SessionStore(context: Context) {
             put("dynamicColor", state.dynamicColor)
             put("artworkAtmosphere", state.artworkAtmosphere)
             put("expressiveMotion", state.expressiveMotion)
+            put("albumSort", state.albumSort.name)
             put("compactLibraryRows", state.compactLibraryRows)
         }
         val output = file.startWrite()
@@ -133,7 +137,9 @@ private fun JSONArray?.toSongList(): List<SongRef> = buildList {
                 folderName = item.optString("folderName", "Music"),
                 genre = item.optString("genre", "Uncategorized"),
                 durationMs = item.optLong("durationMs", 0),
+                discNumber = item.optInt("discNumber", 0),
                 trackNumber = item.optInt("trackNumber", 0),
+                edit = item.optJSONObject("edit")?.let(SongEdit::read),
             ),
         )
     }
@@ -163,4 +169,3 @@ private fun JSONArray?.toPlaylists(): List<UserPlaylist> = buildList {
         add(UserPlaylist(id, name, item.optJSONArray("songs").toStringList(), item.optString("coverUri").takeIf(String::isNotBlank)))
     }
 }
-

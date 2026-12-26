@@ -17,9 +17,31 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel by viewModels<MusicViewModel>()
+
+    private var foregroundJob: Job? = null
+
+    companion object { const val EDIT_ACCEPTED = "dev.swipetune.EDIT_ACCEPTED" }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        editAccepted(intent)
+    }
+
+    private fun editAccepted(intent: Intent) {
+        val uri = intent.getStringExtra(EDIT_ACCEPTED) ?: return
+        intent.removeExtra(EDIT_ACCEPTED)
+        lifecycleScope.launch {
+            viewModel.awaitLibrary()
+            if (viewModel.improvements.state.value.uri == uri) return@launch
+            viewModel.state.value.acceptedSongs.firstOrNull { it.uri == uri }?.let { viewModel.improvements.details(it) }
+        }
+    }
 
     private val audioPermission: String
         get() = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
@@ -27,6 +49,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        editAccepted(intent)
         setContent {
             val state by viewModel.state.collectAsStateWithLifecycle()
             ExpressiveSwipeTuneTheme(state.themeMode, state.dynamicColor) {
@@ -50,6 +73,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.completeDeleteRequest(result.resultCode == Activity.RESULT_OK)
                 }
                 LaunchedEffect(Unit) {
+                    viewModel.awaitLibrary()
                     if (ContextCompat.checkSelfPermission(this@MainActivity, audioPermission) != PackageManager.PERMISSION_GRANTED) {
                         permissionLauncher.launch(audioPermission)
                     }
@@ -66,12 +90,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (ContextCompat.checkSelfPermission(this, audioPermission) == PackageManager.PERMISSION_GRANTED) {
-            viewModel.onAppForeground()
+        viewModel.setVisible(true)
+        foregroundJob = lifecycleScope.launch {
+            viewModel.awaitLibrary()
+            if (ContextCompat.checkSelfPermission(this@MainActivity, audioPermission) == PackageManager.PERMISSION_GRANTED) {
+                viewModel.onAppForeground()
+            }
         }
     }
 
     override fun onStop() {
+        foregroundJob?.cancel()
+        viewModel.setVisible(false)
         viewModel.stopObservingDeviceLibrary()
         super.onStop()
     }

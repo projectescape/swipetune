@@ -6,11 +6,15 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.LruCache
+import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 
 class MusicRepository(private val context: Context) {
     private val indexer = LibraryIndexer(context)
     private val audioExtensions = setOf("mp3", "flac", "m4a", "aac", "wav", "ogg", "opus")
+    private val noEmbeddedArtwork = LruCache<String, Boolean>(2_048)
+    fun resetArtworkMisses() = noEmbeddedArtwork.evictAll()
+
     private val artworkCache = object : LruCache<String, android.graphics.Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.byteCount
     }
@@ -34,38 +38,60 @@ class MusicRepository(private val context: Context) {
         return result.distinctBy(SongRef::uri).sortedBy { it.title.lowercase() }
     }
 
-    suspend fun scanAndIndex(treeUri: Uri): List<SongRef> {
+    suspend fun scanAndIndex(treeUri: Uri, previous: List<SongRef>): List<SongRef> {
         val started = System.currentTimeMillis()
-        val safSongs = scan(treeUri)
-        indexer.replaceSafRoot(treeUri.toString(), treeUri.lastPathSegment ?: "Music", safSongs, started)
-        val mediaStoreSongs = indexer.indexMediaStoreIfPermitted()
-        return deduplicateSources(safSongs + mediaStoreSongs).sortedBy { it.title.lowercase() }
-    }
-
-    suspend fun scanDevice(): List<SongRef> = indexer.indexMediaStoreIfPermitted()
-
-    private fun deduplicateSources(songs: List<SongRef>): List<SongRef> = songs.distinctBy { song ->
-        listOf(song.title, song.artist, song.album)
-            .joinToString("|") { it.trim().lowercase().replace(Regex("[^a-z0-9]+"), " ") } +
-            "|${song.durationMs / 1_000}"
-    }
-
-    fun metadata(song: SongRef): TrackMetadata {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, Uri.parse(song.uri))
-            TrackMetadata(song.title, song.artist, song.album, decodeArtwork(song.uri, retriever.embeddedPicture))
-        } finally {
-            retriever.release()
+        val old = previous.associateBy { it.uri }
+        val documents = scan(treeUri)
+        // Ask Android to resolve document aliases. Unknown aliases remain visible.
+        val aliases = documents.mapNotNull { song ->
+            val media = runCatching { MediaStore.getMediaUri(context, Uri.parse(song.uri)) }.getOrNull()
+            media?.takeIf { it.authority == "media" && it.pathSegments.firstOrNull() != "internal" }
+                ?.lastPathSegment?.toLongOrNull()?.let { it to song.uri }
+        }.toMap()
+        val redundant = mutableSetOf<String>()
+        val device = indexer.indexMediaStoreIfPermitted { song ->
+            val document = aliases[Uri.parse(song.uri).lastPathSegment?.toLongOrNull()]
+            if (document != null && document in old && song.uri !in old) null
+            else {
+                if (document != null) redundant += document
+                applyEdit(song, old)
+            }
         }
+        val folder = documents.filterNot { it.uri in redundant }.map { applyEdit(it, old) }
+        indexer.replaceSafRoot(treeUri.toString(), treeUri.lastPathSegment ?: "Music", folder, started)
+        return (folder + device).distinctBy { it.uri }.sortedBy { it.title.lowercase() }
     }
 
-    fun artwork(song: SongRef): android.graphics.Bitmap? {
-        artworkCache.get(song.uri)?.let { return it }
+    suspend fun scanDevice(previous: List<SongRef>): List<SongRef> {
+        val old = previous.filter { it.edit != null }.associateBy { it.uri }
+        return indexer.indexMediaStoreIfPermitted { applyEdit(it, old) }
+    }
+
+    private fun applyEdit(song: SongRef, old: Map<String, SongRef>): SongRef {
+        val prior = old[song.uri]?.takeIf { it.edit != null } ?: return song
+        return song.withEditsFrom(prior, context.fileVersion(song.uri)?.stamp)
+    }
+
+    fun metadata(song: SongRef) = TrackMetadata(song.title, song.artist, song.album, artwork(song))
+
+    private val SongRef.artKey get() = edit?.cover?.let { "edition:$it" } ?: uri
+
+    fun cachedArt(song: SongRef) = artworkCache.get(song.artKey) ?: artworkCache.get("thumbnail:${song.artKey}")
+
+    fun artwork(song: SongRef, thumbnail: Boolean = false): android.graphics.Bitmap? {
+        val key = if (thumbnail) "thumbnail:${song.artKey}" else song.artKey
+        artworkCache.get(key)?.let { return it }
+        mbid(song.edit?.cover)?.let { release ->
+            val file = context.filesDir.resolve("cover-$release.jpg")
+            if (file.exists()) decodeArtwork(key, file.readBytes(), if (thumbnail) 192 else 768)?.let { return it }
+        }
+        if (noEmbeddedArtwork.get(song.uri) == true) return null
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, Uri.parse(song.uri))
-            decodeArtwork(song.uri, retriever.embeddedPicture)
+            val bytes = retriever.embeddedPicture
+            if (bytes == null) noEmbeddedArtwork.put(song.uri, true)
+            decodeArtwork(key, bytes, if (thumbnail) 192 else 768)
         } finally {
             retriever.release()
         }
@@ -107,21 +133,21 @@ class MusicRepository(private val context: Context) {
                 genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
                     ?.takeIf(String::isNotBlank) ?: "Uncategorized",
                 durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0,
-                trackNumber = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
-                    ?.substringBefore('/')?.toIntOrNull() ?: 0,
+                trackNumber = tagNumber(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)),
+                discNumber = tagNumber(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)),
             )
         }.getOrElse {
             SongRef(uri = file.uri.toString(), fileName = fileName, folderName = folderName)
         }.also { retriever.release() }
     }
 
-    private fun decodeArtwork(uri: String, bytes: ByteArray?): android.graphics.Bitmap? {
+    private fun decodeArtwork(uri: String, bytes: ByteArray?, limit: Int): android.graphics.Bitmap? {
         artworkCache.get(uri)?.let { return it }
         bytes ?: return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         var sample = 1
-        while (bounds.outWidth / sample > 768 || bounds.outHeight / sample > 768) sample *= 2
+        while (bounds.outWidth / sample > limit || bounds.outHeight / sample > limit) sample *= 2
         val bitmap = runCatching {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
         }.getOrNull()
@@ -129,4 +155,3 @@ class MusicRepository(private val context: Context) {
         return bitmap
     }
 }
-
