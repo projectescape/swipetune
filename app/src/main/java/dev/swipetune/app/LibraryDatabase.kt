@@ -158,6 +158,11 @@ data class GenreSummary(val genre: String, val trackCount: Int)
 data class FolderSummary(val folderPath: String, val folderName: String, val trackCount: Int)
 data class HistorySummary(val trackUri: String, val lastPlayedMs: Long, val playCount: Int, val listenedMs: Long)
 
+// The album's credited artist wins. Keys end in "|" when the files carry no album artist; the
+// albums row then only holds a guess, so the credit is inferred from the tracks instead.
+private const val ALBUM_CREDIT = "CASE WHEN t.albumKey NOT LIKE '%|' AND MAX(a.albumArtist) != '' THEN MAX(a.albumArtist) " +
+    "WHEN COUNT(DISTINCT t.artistDisplay) > 1 THEN 'Various artists' ELSE MAX(t.artistDisplay) END"
+
 @Dao
 interface LibraryDao {
     @Query("UPDATE tracks SET title = :title, titleSort = :sort, artistDisplay = :artist, albumTitle = :album, albumKey = :albumKey, trackNumber = :track, discNumber = :disc WHERE uri = :uri")
@@ -190,10 +195,10 @@ interface LibraryDao {
     @Query("SELECT * FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') AND (title LIKE '%' || :query || '%' OR artistDisplay LIKE '%' || :query || '%' OR albumTitle LIKE '%' || :query || '%') ORDER BY titleSort LIMIT :limit")
     suspend fun searchTracks(query: String, limit: Int = 200): List<TrackEntity>
 
-    @Query("SELECT albumKey, albumTitle AS title, CASE WHEN COUNT(DISTINCT artistDisplay) > 1 THEN 'Various artists' ELSE MAX(artistDisplay) END AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY albumKey ORDER BY title COLLATE NOCASE")
+    @Query("SELECT t.albumKey, t.albumTitle AS title, $ALBUM_CREDIT AS artist, COUNT(*) AS trackCount, SUM(t.durationMs) AS durationMs FROM tracks t LEFT JOIN albums a ON a.`key` = t.albumKey WHERE t.missing = 0 AND t.uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY t.albumKey ORDER BY title COLLATE NOCASE")
     fun observeAlbums(): Flow<List<AlbumSummary>>
 
-    @Query("SELECT albumKey, albumTitle AS title, CASE WHEN COUNT(DISTINCT artistDisplay) > 1 THEN 'Various artists' ELSE MAX(artistDisplay) END AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY albumKey ORDER BY title COLLATE NOCASE")
+    @Query("SELECT t.albumKey, t.albumTitle AS title, $ALBUM_CREDIT AS artist, COUNT(*) AS trackCount, SUM(t.durationMs) AS durationMs FROM tracks t LEFT JOIN albums a ON a.`key` = t.albumKey WHERE t.missing = 0 AND t.uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY t.albumKey ORDER BY title COLLATE NOCASE")
     suspend fun albumsOnce(): List<AlbumSummary>
 
     @Query("SELECT artistDisplay AS artist, COUNT(*) AS trackCount, COUNT(DISTINCT albumKey) AS albumCount FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY artistDisplay ORDER BY artist COLLATE NOCASE")
