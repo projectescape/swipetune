@@ -11,8 +11,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 
+internal interface CredentialStore {
+    fun read(): JSONObject
+    fun write(value: JSONObject)
+}
+
 /** Credentials and PKCE verifier never enter SharedPreferences or Android backups. */
-internal class ServiceCredentials(context: Context, private val service: String) {
+internal class ServiceCredentials(context: Context, private val service: String) : CredentialStore {
     private val file = AtomicFile(context.noBackupFilesDir.resolve("$service-credentials.enc"))
     private val key: SecretKey
         get() {
@@ -26,7 +31,7 @@ internal class ServiceCredentials(context: Context, private val service: String)
                 }
         }
 
-    @Synchronized fun read(): JSONObject {
+    @Synchronized override fun read(): JSONObject {
         if (!file.baseFile.exists()) return JSONObject()
         return try {
             val bytes = file.readFully()
@@ -38,7 +43,7 @@ internal class ServiceCredentials(context: Context, private val service: String)
         }
     }
 
-    @Synchronized fun write(value: JSONObject) {
+    @Synchronized override fun write(value: JSONObject) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
         val output = file.startWrite()
         try {
