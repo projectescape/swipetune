@@ -221,4 +221,46 @@ class BackupRemapTest {
         assertEquals(listOf(event), remapPlayEvents(listOf(event), remapMapping(saved, listOf(a))))
         assertTrue(remapPlayEvents(listOf(event), remapMapping(saved.copy(mediaStoreVersion = "x"), listOf(a))).isEmpty())
     }
+
+    @Test fun fileNameAloneNeverCarriesARejectionAcrossDatabases() {
+        // Rejected A/01.mp3 with no artist and no length. Only B/01.mp3 shares the generic name.
+        val original = SongRef("content://media/external/audio/media/1", "01.mp3", folderName = "A")
+        val saved = PersistedState(songs = listOf(original), decisions = mapOf(original.uri to ReviewDecision.REJECTED),
+            favorites = setOf(original.uri), mediaStoreVersion = "a")
+        for (id in listOf(5, 1)) { // a different URI, then the recycled URI
+            val other = SongRef("content://media/external/audio/media/$id", "01.mp3", folderName = "B", durationMs = 241_000)
+            val next = reconcileLibrary(saved, listOf(other), null, "b")
+            assertTrue("id $id", next.decisions.isEmpty())
+            assertTrue("id $id", rejected(next).isEmpty())
+            assertEquals("id $id: stays pending review", listOf(other.uri), next.swipeOrder.drop(next.swipeCursor))
+        }
+        // Unknown saved version: when the IDs demonstrably still hold, a song on its own ID keeps its rejection.
+        val upgrade = reconcileLibrary(saved.copy(mediaStoreVersion = null), listOf(original), null, null)
+        assertEquals(listOf(original), rejected(upgrade))
+    }
+
+    @Test fun fileNameMatchWithIndependentEvidenceCarriesARejection() {
+        val bare = SongRef("content://media/external/audio/media/1", "01.mp3")
+        fun carried(saved: SongRef, scanned: SongRef) = reconcileLibrary(
+            PersistedState(songs = listOf(saved), decisions = mapOf(saved.uri to ReviewDecision.REJECTED), mediaStoreVersion = "a"),
+            listOf(scanned), null, "b",
+        ).decisions[scanned.uri] == ReviewDecision.REJECTED
+        val moved = bare.copy(uri = "content://media/external/audio/media/5")
+        assertTrue(carried(bare.copy(artist = "Artist"), moved.copy(artist = "Artist")))
+        assertTrue(carried(bare.copy(album = "Album"), moved.copy(album = "Album")))
+        assertTrue(carried(bare.copy(durationMs = 241_000), moved.copy(durationMs = 240_500)))
+        assertTrue(carried(bare.copy(durationMs = 241_000), bare.copy(durationMs = 241_000)))
+        assertFalse(carried(bare.copy(album = "Album"), moved))
+    }
+
+    @Test fun remappedPlaylistsKeepOrderAndRepeats() {
+        val one = song(1, "one.mp3"); val two = song(2, "two.mp3")
+        val saved = PersistedState(songs = listOf(one, two),
+            playlists = listOf(UserPlaylist("p", "Mix", listOf(one.uri, two.uri, one.uri)), UserPlaylist("q", "Twice", listOf(one.uri, one.uri))),
+            mediaStoreVersion = "a")
+        val next = reconcileLibrary(saved, listOf(song(7, "one.mp3"), song(8, "two.mp3")), null, "b")
+        val m = "content://media/external/audio/media/"
+        assertEquals(listOf("${m}7", "${m}8", "${m}7"), next.playlists[0].songUris)
+        assertEquals(listOf("${m}7", "${m}7"), next.playlists[1].songUris)
+    }
 }
