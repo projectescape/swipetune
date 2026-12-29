@@ -418,17 +418,18 @@ class PlaybackService : MediaLibraryService() {
         accumulateHistoryTime()
         val listened = historyListenedMs
         if (listened >= 10_000 || completed) {
+            val event = PlayEventEntity(
+                trackUri = uri,
+                startedAtMs = historyStartedAtMs,
+                listenedMs = listened,
+                completed = completed,
+                skipped = !completed && listened in 1..29_999,
+                source = "local",
+            )
             serviceScope.launch {
-                libraryDao.addPlayEvent(
-                    PlayEventEntity(
-                        trackUri = uri,
-                        startedAtMs = historyStartedAtMs,
-                        listenedMs = listened,
-                        completed = completed,
-                        skipped = !completed && listened in 1..29_999,
-                        source = "local",
-                    ),
-                )
+                // A database that can't open (e.g. a failed migration) must not take playback down.
+                runCatching { libraryDao.addPlayEvent(event) }
+                    .onFailure { android.util.Log.e("SwipeTune", "Couldn't record a play", it) }
             }
         }
         historyTrackUri = null

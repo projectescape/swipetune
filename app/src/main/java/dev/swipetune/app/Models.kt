@@ -23,8 +23,22 @@ data class SongRef(
 /** Groups folders by real location, so two different "Live" folders don't merge. */
 internal val SongRef.folderKey get() = folderPath.ifBlank { folderName }
 
-/** Review scopes saved before folder paths existed are folder names; keep honouring them. */
-internal fun SongRef.inReviewScope(scope: String?) = scope == null || folderKey == scope || folderName == scope
+/**
+ * Review scopes are saved with their type. A path scope ("path:Music/Live") is one folder location.
+ * Scopes saved before folder paths existed are bare folder names; only those still match by name.
+ */
+private const val PATH_SCOPE = "path:"
+
+internal fun pathScope(folderKey: String) = PATH_SCOPE + folderKey
+
+/** The folder a review scope names, for display. */
+internal fun reviewScopeLabel(scope: String?) = scope?.removePrefix(PATH_SCOPE)
+
+internal fun SongRef.inReviewScope(scope: String?) = when {
+    scope == null -> true
+    scope.startsWith(PATH_SCOPE) -> folderKey == scope.removePrefix(PATH_SCOPE)
+    else -> folderKey == scope || folderName == scope
+}
 
 /**
  * Identifies an album. Two albums with the same title by different album artists stay apart;

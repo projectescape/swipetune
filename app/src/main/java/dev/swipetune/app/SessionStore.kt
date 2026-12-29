@@ -153,7 +153,9 @@ class SessionStore(
             return@withLock
         }
         val imported = try {
-            parsePersistedState(legacyFile.readFully().toString(Charsets.UTF_8))
+            // Strict: "{}" or a damaged record would otherwise parse as an empty library, and the
+            // diff below would delete the rows Room already holds.
+            parsePersistedState(legacyFile.readFully().toString(Charsets.UTF_8), strict = true)
         } catch (error: Exception) {
             // Never import or overwrite a damaged copy. Room's own rows (tracks, and the user data
             // the old version mirrored) are kept, which is more than older versions could recover.

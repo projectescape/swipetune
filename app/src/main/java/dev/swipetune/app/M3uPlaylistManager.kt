@@ -20,14 +20,10 @@ class M3uPlaylistManager(private val context: Context) {
             playlistLocation?.let { M3uPaths.relativeTo(location, it) }
                 ?: location.path.also { rootRelative = true }
         }
-        val body = buildString {
-            appendLine("#EXTM3U")
-            if (rootRelative) appendLine(M3uPaths.ROOT_RELATIVE_NOTE)
-            listed.forEachIndexed { index, song ->
-                appendLine("#EXTINF:${song.durationMs / 1000},${song.artist} - ${song.title}")
-                appendLine(entries[index])
-            }
-        }
+        val body = M3uPaths.body(
+            listed.mapIndexed { index, song -> "${song.durationMs / 1000},${song.artist} - ${song.title}" to entries[index] },
+            rootRelative,
+        )
         context.contentResolver.openOutputStream(destination, "wt")?.bufferedWriter()?.use { it.write(body) }
             ?: error("Could not write this playlist")
     }
@@ -35,22 +31,17 @@ class M3uPlaylistManager(private val context: Context) {
     fun import(source: Uri, songs: List<SongRef>): Pair<String, List<String>> {
         val lines = context.contentResolver.openInputStream(source)?.bufferedReader()?.use { it.readLines() }
             ?: error("Could not read this playlist")
-        val entries = M3uPaths.entries(lines)
         val byUri = songs.associateBy(SongRef::uri)
         val playlistLocation by lazy { location(source) }
         // Only resolve library paths when some entry isn't an old SwipeTune URI.
         val matcher by lazy { M3uMatcher(songs, locations(songs).mapValues { it.value.path }) }
-        val matches = entries.asSequence()
-            .mapNotNull { entry ->
-                byUri[entry]?.uri ?: if (entry.startsWith("content://")) {
-                    matcher.match(documentLocation(Uri.parse(entry))?.path ?: entry)
-                } else {
-                    // "../Music/x.mp3" is relative to the playlist; root-relative and foreign paths fall back to suffix matching.
-                    M3uPaths.resolve(entry, playlistLocation)?.let(matcher::match) ?: matcher.match(entry)
-                }
+        val matches = M3uPaths.resolveEntries(lines) { entry ->
+            byUri[entry]?.uri ?: if (entry.startsWith("content://")) {
+                matcher.match(documentLocation(Uri.parse(entry))?.path ?: entry)
+            } else {
+                matcher.matchRelative(entry, playlistLocation)
             }
-            .distinct()
-            .toList()
+        }
         val name = source.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')?.ifBlank { "Imported playlist" }
             ?: "Imported playlist"
         return name to matches
@@ -116,6 +107,22 @@ internal object M3uPaths {
     /** Playlist entries: non-blank, non-comment lines, with a UTF-8 byte order mark removed. */
     fun entries(lines: List<String>): List<String> =
         lines.map { it.trim().removePrefix("\uFEFF").trim() }.filter { it.isNotBlank() && !it.startsWith('#') }
+
+    /** Playlist text; each item is an `#EXTINF` payload and its path. */
+    fun body(items: List<Pair<String, String>>, rootRelative: Boolean): String = buildString {
+        appendLine("#EXTM3U")
+        if (rootRelative) appendLine(ROOT_RELATIVE_NOTE)
+        items.forEach { (info, path) ->
+            appendLine("#EXTINF:$info")
+            appendLine(entryLine(path))
+        }
+    }
+
+    /** A path line; `#1.mp3` would read as a comment, so it is written `./#1.mp3`. */
+    fun entryLine(path: String): String = if (path.startsWith('#')) "./$path" else path
+
+    /** Resolves entries in file order, keeping repeats: a playlist may list a track more than once. */
+    fun resolveEntries(lines: List<String>, resolve: (String) -> String?): List<String> = entries(lines).mapNotNull(resolve)
 
     fun normalize(entry: String): String {
         var path = entry.trim().replace('\\', '/')
@@ -203,6 +210,10 @@ internal class M3uMatcher(songs: List<SongRef>, paths: Map<String, String>) {
         { song -> paths[song.uri]?.substringAfterLast('/')?.lowercase() ?: song.fileName.lowercase() },
         { song -> Candidate(song.uri, paths[song.uri]?.lowercase()?.split('/')?.dropLast(1)?.asReversed().orEmpty()) },
     )
+
+    /** "../Music/x.mp3" is relative to the playlist; root-relative and foreign paths fall back to suffix matching. */
+    fun matchRelative(entry: String, playlist: M3uPaths.Location?): String? =
+        M3uPaths.resolve(entry, playlist)?.let(::match) ?: match(entry)
 
     fun match(entry: String): String? {
         val segments = M3uPaths.normalize(entry).lowercase().split('/').filter(String::isNotEmpty)

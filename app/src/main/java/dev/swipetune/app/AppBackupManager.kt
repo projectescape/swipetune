@@ -79,17 +79,36 @@ class AppBackupManager(
         val events = buildList {
             repeat(eventsJson.length()) { index -> eventsJson.optJSONObject(index)?.toPlayEvent()?.let(::add) }
         }
-        manifest.optJSONObject("playback")?.toPlaybackPreferences()?.let(PlaybackPreferencesStore(context)::save)
-        // Restored under the source device's keys; the post-restore scan re-keys them with the songs.
-        LyricsRepository(context).restoreAll(lyrics)
-        database.withTransaction {
-            saveState(restored)
-            database.libraryDao().clearPlayEvents()
-            if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
-            // Restored events use the backup's IDs, like the restored state. The next scan matches both.
-            restored.mediaStoreVersion?.let { database.libraryDao().putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
-                ?: database.libraryDao().deleteMarker(PLAY_EVENTS_MEDIA_STORE_MARKER)
-            database.libraryDao().putMarker(AppMarkerEntity("last_explicit_restore", System.currentTimeMillis().toString()))
+        val preferencesStore = PlaybackPreferencesStore(context)
+        val preferences = manifest.optJSONObject("playback")?.toPlaybackPreferences()
+        val localPreferences = preferencesStore.load()
+        // Written aside under the backup's keys. The post-restore scan moves only these to the
+        // matched songs (see LyricsRepository.followMatches); this device's own files are kept.
+        val stagedLyrics = LyricsRepository(context).stageRestore(lyrics)
+        var published = false
+        try {
+            database.withTransaction {
+                saveState(restored)
+                database.libraryDao().clearPlayEvents()
+                if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
+                // Restored events use the backup's IDs, like the restored state. The next scan matches both.
+                restored.mediaStoreVersion?.let { database.libraryDao().putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+                    ?: database.libraryDao().deleteMarker(PLAY_EVENTS_MEDIA_STORE_MARKER)
+                database.libraryDao().putMarker(AppMarkerEntity("last_explicit_restore", System.currentTimeMillis().toString()))
+                // Files and settings last, once the library is replaced: a failure here rolls Room back too.
+                published = true
+                stagedLyrics.publish()
+                preferences?.let(preferencesStore::save)
+            }
+        } catch (error: Throwable) {
+            // Room rolled back (or never committed); put the files and settings back to match it.
+            if (published) {
+                runCatching { stagedLyrics.rollback() }
+                runCatching { preferencesStore.save(localPreferences) }
+            }
+            throw error
+        } finally {
+            stagedLyrics.finish()
         }
         return restored
     }

@@ -39,7 +39,18 @@ class RemapCarryOverTest {
         val b = SongRef("2", "b.mp3", folderName = "Live", folderPath = "Music/BandB/Live")
         assertEquals(2, listOf(a, b).groupBy { it.folderKey }.size)
         assertTrue(a.inReviewScope("Live")) // scope saved before paths existed
-        assertTrue(a.inReviewScope("Music/BandA/Live"))
-        assertTrue(!b.inReviewScope("Music/BandA/Live"))
+        assertTrue(a.inReviewScope(pathScope("Music/BandA/Live")))
+        assertTrue(!b.inReviewScope(pathScope("Music/BandA/Live")))
+    }
+
+    @Test fun aTopLevelFolderScopeDoesNotAdmitNestedFoldersWithItsName() {
+        val root = SongRef("1", "a.mp3", folderName = "Live", folderPath = "Live")
+        val nested = SongRef("2", "b.mp3", folderName = "Live", folderPath = "Music/Band/Live")
+        assertTrue(root.inReviewScope(pathScope(root.folderKey)))
+        assertTrue(!nested.inReviewScope(pathScope(root.folderKey)))
+        // Only a scope saved before paths existed still matches by folder name.
+        assertTrue(nested.inReviewScope("Live"))
+        assertEquals("Live", reviewScopeLabel(pathScope("Live")))
+        assertEquals("Live", reviewScopeLabel("Live"))
     }
 }
