@@ -45,8 +45,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val artworkDispatcher = Dispatchers.IO.limitedParallelism(3)
 
     private val writer = PersistenceWriter(store, _state)
-    private val playback = PlaybackController(viewModelScope, _state, store, repository, lyricsRepository)
-    private val scanner = LibraryScanner(application, viewModelScope, _state, repository, lyricsRepository, writer)
+    private val playback = PlaybackController(viewModelScope, _state, repository, lyricsRepository)
+    private val scanner = LibraryScanner(application, viewModelScope, _state, repository, lyricsRepository, writer, database)
     private val review = ReviewActions(_state, writer, playback)
     private val playlists = PlaylistActions(viewModelScope, _state, writer, m3uManager)
     private val deletion = DeletionFlow(application, viewModelScope, _state, repository, writer, playback, scanner)
@@ -73,7 +73,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 playbackPreferences = withContext(Dispatchers.IO) { playbackPreferencesStore.load() },
                 errorMessage = if (failure != null) {
                     "Couldn’t open your saved library, so changes won’t be saved until SwipeTune restarts. Nothing was deleted."
-                } else store.recoveryNotice,
+                } else null,
+                recoveryNotice = store.recoveryNotice,
             )
             startSessionObservers()
         }
@@ -287,6 +288,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun completeDeleteRequest(approved: Boolean) = deletion.completeDeleteRequest(approved)
 
     fun clearMessage() = _state.update { it.copy(statusMessage = null, errorMessage = null) }
+
+    fun dismissRecoveryNotice() = _state.update { it.copy(recoveryNotice = null) }
 
     override fun onCleared() {
         playback.cancelQueueBuild()

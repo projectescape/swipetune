@@ -32,6 +32,29 @@ class StateChangesTest {
         assertEquals(1, changes.session?.swipeCursor)
     }
 
+    @Test fun missingSongsWriteOnlyWhatChanged() {
+        val away = SongRef("gone", "Gone.mp3", title = "Gone", artist = "A")
+        val absent = reviewing.copy(missingSongs = listOf(away))
+        val added = stateChanges(reviewing, absent)
+        assertEquals(listOf(away), added.missingSongs)
+        assertTrue(added.missingSongsRemoved.isEmpty())
+        assertTrue(stateChanges(absent, absent.copy(missingSongs = listOf(away.copy()))).isEmpty)
+
+        val dropped = stateChanges(absent, reviewing)
+        assertEquals(listOf("gone"), dropped.missingSongsRemoved)
+        assertTrue(dropped.missingSongs.isEmpty())
+
+        // The one-time import of a state file that kept absent songs carries them into Room.
+        val imported = stateChanges(PersistedState(), parsePersistedState(encodePersistedState(absent)))
+        assertEquals(listOf(away), imported.missingSongs)
+
+        // Listed as present too: the library wins, and the details are not kept as absent.
+        val both = absent.copy(songs = songs + away)
+        val changes = stateChanges(absent, both)
+        assertEquals(listOf("gone"), changes.missingSongsRemoved)
+        assertTrue(changes.missingSongs.isEmpty())
+    }
+
     @Test fun equalSnapshotsWriteNothing() {
         assertTrue(stateChanges(reviewing, reviewing).isEmpty)
         // Rebuilt from the same values, as after a reload, still nothing to write.

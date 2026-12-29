@@ -21,12 +21,17 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -145,6 +150,16 @@ internal fun ExpressiveSwipeTuneApp(viewModel: MusicViewModel, onChooseFolder: (
                 FullPlayerOverlay(state, viewModel, onDismiss = { showPlayer = false })
             }
             ImproveLibrary(state, viewModel)
+            // A dialog, not a snackbar: it must stay until read, and must not block transient messages.
+            state.recoveryNotice?.let { notice ->
+                AlertDialog(
+                    onDismissRequest = viewModel::dismissRecoveryNotice,
+                    icon = { Icon(Icons.Default.Warning, null) },
+                    title = { Text("Library state was reset") },
+                    text = { Text(notice) },
+                    confirmButton = { TextButton(onClick = viewModel::dismissRecoveryNotice) { Text("OK") } },
+                )
+            }
             if (showPlayer) SnackbarHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 60.dp))
         }
     }

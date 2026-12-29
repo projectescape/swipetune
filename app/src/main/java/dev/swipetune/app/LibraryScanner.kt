@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +31,7 @@ internal class LibraryScanner(
     private val repository: MusicRepository,
     private val lyricsRepository: LyricsRepository,
     private val writer: PersistenceWriter,
+    private val database: SwipeTuneDatabase,
 ) {
     private var observingDeviceLibrary = false
     private var mediaStoreRescanJob: Job? = null
@@ -49,10 +52,11 @@ internal class LibraryScanner(
         scope.launch { scanLock.withLock {
             state.update { it.copy(isScanning = true, errorMessage = null, statusMessage = "Adding folder…") }
             runCatching {
-                val songs = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, state.value.songs) }
-                mergeScannedLibrary(songs, uri.toString(), repository.mediaStoreVersion())
-            }.onSuccess { persisted ->
+                val scan = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, state.value.songs) }
+                mergeScannedLibrary(scan.songs, uri.toString(), repository.mediaStoreVersion()) to scan
+            }.onSuccess { (persisted, scan) ->
                 writer.saveAndShow(persisted)
+                indexAfterSave(scan)
                 state.update {
                     it.copy(isScanning = false, statusMessage = "Library updated · ${persisted.songs.size} songs")
                 }
@@ -75,16 +79,18 @@ internal class LibraryScanner(
                 )
             }
             runCatching {
-                val songs = withContext(Dispatchers.IO) {
+                val scan = withContext(Dispatchers.IO) {
                     state.value.folderUri?.let { repository.scanAndIndex(Uri.parse(it), state.value.songs) } ?: repository.scanDevice(state.value.songs)
                 }
                 repository.resetArtworkMisses()
                 val current = state.value
                 val version = repository.mediaStoreVersion()
-                if (songs == current.songs && version == current.mediaStoreVersion) null
-                else mergeScannedLibrary(songs, current.folderUri, version)
-            }.onSuccess { persisted ->
+                val songs = scan.songs
+                (if (songs == current.songs && version == current.mediaStoreVersion) null
+                else mergeScannedLibrary(songs, current.folderUri, version)) to scan
+            }.onSuccess { (persisted, scan) ->
                 if (persisted != null) writer.saveAndShow(persisted)
+                indexAfterSave(scan)
                 state.update {
                     it.copy(
                         isScanning = false,
@@ -131,14 +137,59 @@ internal class LibraryScanner(
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
         val saved = old.toPersisted()
         if (idsTrusted(saved, mediaStoreVersion)) return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
-        // Saved URIs are being re-matched to this device's files: lyrics and edits must follow them.
-        val moved = remapMapping(saved, songs).filter { (from, to) -> from != to }
+        // Saved URIs are being re-matched to this device's files: history, lyrics and edits follow them.
+        val remap = remapMapping(saved, songs)
+        // Move listening history first: if this fails the state isn't saved, so the match runs again.
+        val firstMatch = moveListeningHistory(remap, mediaStoreVersion)
+        // Only verified matches carry a song's own data; nothing is moved onto an unchecked file.
+        val moved = remap.verified.filter { (from, to) -> from != to }
         val carried = if (moved.isEmpty()) songs else withContext(Dispatchers.IO) {
-            runCatching { lyricsRepository.move(moved) }
-                .onFailure { android.util.Log.w("SwipeTune", "Couldn't move lyrics after remap", it) }
-            carryEdits(saved.songs, songs, moved, repository::editStamp)
+            // Lyrics files aren't transactional: move them once per MediaStore database, like the
+            // history, so a retried merge can't shift them again along a chain (19 -> 20 -> 21).
+            if (firstMatch) {
+                runCatching { lyricsRepository.move(moved) }
+                    .onFailure { android.util.Log.w("SwipeTune", "Couldn't move lyrics after remap", it) }
+            }
+            carryEdits(saved.songs + saved.missingSongs, songs, moved, repository::editStamp)
         }
         return reconcileLibrary(saved, carried, folderUri, mediaStoreVersion)
+    }
+
+    /**
+     * Applies the verified song matches to `play_events` once per MediaStore database, in one
+     * transaction. Returns false when this database was already matched.
+     */
+    private suspend fun moveListeningHistory(remap: UriRemap, mediaStoreVersion: String?): Boolean {
+        val dao = database.libraryDao()
+        return database.withTransaction {
+            // Already matched to this database: the state save after a previous match didn't complete.
+            if (mediaStoreVersion != null && dao.marker(PLAY_EVENTS_MEDIA_STORE_MARKER)?.value == mediaStoreVersion) return@withTransaction false
+            val events = dao.playEventsOnce()
+            val moved = remapPlayEvents(events, remap)
+            if (moved != events) {
+                // Rewriting the table at once handles chains such as 19 -> 20 and 20 -> 21.
+                dao.clearPlayEvents()
+                if (moved.isNotEmpty()) dao.addPlayEvents(moved)
+            }
+            mediaStoreVersion?.let { dao.putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+            true
+        }
+    }
+
+    /**
+     * Writes a scan's file details only once the merged library state is in Room: until then the
+     * tracks table holds the details the next merge checks files against (see [PendingIndex]).
+     */
+    private suspend fun indexAfterSave(scan: MusicRepository.LibraryScan) {
+        if (!writer.flushSaves()) return
+        try {
+            withContext(Dispatchers.IO) { scan.index.commit(writer.stored.songs.associateBy(SongRef::uri)) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // Only browsing details (Android Auto, folders) are stale; the next scan writes them again.
+            android.util.Log.e("SwipeTune", "Couldn't index the library", error)
+        }
     }
 }
 

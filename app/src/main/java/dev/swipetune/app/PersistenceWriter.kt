@@ -44,21 +44,41 @@ internal class PersistenceWriter(
      * Returns false when it couldn't; failures are shown, never thrown.
      */
     suspend fun flushSaves(): Boolean = withContext(Dispatchers.IO) {
-        saveLock.withLock {
-            val target = pendingSave ?: return@withLock !savesDisabled
-            if (savesDisabled) return@withLock false
-            if (target === persisted) return@withLock true
-            try {
-                store.write(persisted, target)
-                persisted = target
-                true
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                // A failed write must never take the whole app down or stop later saves.
-                reportSaveFailure("Couldn’t save your changes", error)
-                false
+        saveLock.withLock { writePendingLocked() }
+    }
+
+    /** What Room holds. After a successful [flushSaves], the newest snapshot. */
+    val stored: PersistedState get() = persisted
+
+    /**
+     * Replaces the stored state through [replace], which writes it with the `save` it is given,
+     * inside its own transaction (a backup restore, together with its play history). Pending
+     * changes are written first; if they can't be, nothing is replaced.
+     */
+    suspend fun replaceStored(replace: suspend (save: suspend (PersistedState) -> Unit) -> PersistedState): PersistedState =
+        withContext(Dispatchers.IO) {
+            saveLock.withLock {
+                check(writePendingLocked()) { "Couldn’t save your latest changes, so the backup wasn’t restored." }
+                val before = persisted
+                replace { after -> store.write(before, after) }.also { persisted = it }
             }
+        }
+
+    /** The body of [flushSaves], for callers already holding [saveLock]. */
+    private suspend fun writePendingLocked(): Boolean {
+        val target = pendingSave ?: return !savesDisabled
+        if (savesDisabled) return false
+        if (target === persisted) return true
+        return try {
+            store.write(persisted, target)
+            persisted = target
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // A failed write must never take the whole app down or stop later saves.
+            reportSaveFailure("Couldn’t save your changes", error)
+            false
         }
     }
 
@@ -82,6 +102,7 @@ internal class PersistenceWriter(
             isDeleting = playback.isDeleting,
             statusMessage = playback.statusMessage,
             errorMessage = playback.errorMessage,
+            recoveryNotice = playback.recoveryNotice,
             playbackQueue = playback.playbackQueue,
             shuffleEnabled = playback.shuffleEnabled,
             repeatMode = playback.repeatMode,
@@ -112,6 +133,7 @@ internal fun PersistedState.toUiState() = AppUiState(
     compactLibraryRows = compactLibraryRows,
     albumSort = albumSort,
     mediaStoreVersion = mediaStoreVersion,
+    missingSongs = missingSongs,
 )
 
 internal fun AppUiState.toPersisted() = PersistedState(
@@ -131,4 +153,5 @@ internal fun AppUiState.toPersisted() = PersistedState(
     compactLibraryRows = compactLibraryRows,
     albumSort = albumSort,
     mediaStoreVersion = mediaStoreVersion,
+    missingSongs = missingSongs,
 )
