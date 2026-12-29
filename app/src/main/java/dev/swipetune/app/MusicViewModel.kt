@@ -130,7 +130,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val initial = withContext(Dispatchers.IO) {
                 store.load().toUiState().copy(
                     playbackPreferences = playbackPreferencesStore.load(),
-                    errorMessage = store.recoveryNotice,
+                    recoveryNotice = store.recoveryNotice,
                 )
             }
             _state.value = initial
@@ -968,6 +968,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearMessage() = _state.update { it.copy(statusMessage = null, errorMessage = null) }
 
+    fun dismissRecoveryNotice() = _state.update { it.copy(recoveryNotice = null) }
+
     /** Writes only what changed, so each swipe is O(1) and earlier decision times are preserved. */
     private suspend fun storeDecisions(before: Map<String, ReviewDecision>, after: Map<String, ReviewDecision>) {
         val delta = decisionChanges(before, after)
@@ -1006,6 +1008,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             isDeleting = playback.isDeleting,
             statusMessage = playback.statusMessage,
             errorMessage = playback.errorMessage,
+            recoveryNotice = playback.recoveryNotice,
             playbackQueue = playback.playbackQueue,
             shuffleEnabled = playback.shuffleEnabled,
             repeatMode = playback.repeatMode,
@@ -1017,10 +1020,30 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         sessionSaves.trySend(persisted)
     }
 
-    private fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?, mediaStoreVersion: String?): PersistedState {
+    private suspend fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?, mediaStoreVersion: String?): PersistedState {
         val old = _state.value
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
-        return reconcileLibrary(old.toPersisted(), songs, folderUri, mediaStoreVersion)
+        val saved = old.toPersisted()
+        // Move listening history first: if this fails the state isn't saved, so the match runs again.
+        if (!idsTrusted(saved, mediaStoreVersion)) moveListeningHistory(remapMapping(saved, songs), mediaStoreVersion)
+        return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
+    }
+
+    /** Applies the verified song matches to `play_events` once per MediaStore database, in one transaction. */
+    private suspend fun moveListeningHistory(remap: UriRemap, mediaStoreVersion: String?) {
+        val dao = database.libraryDao()
+        database.withTransaction {
+            // Already matched to this database: the state save after a previous match didn't complete.
+            if (mediaStoreVersion != null && dao.marker(PLAY_EVENTS_MEDIA_STORE_MARKER)?.value == mediaStoreVersion) return@withTransaction
+            val events = dao.playEventsOnce()
+            val moved = remapPlayEvents(events, remap)
+            if (moved != events) {
+                // Rewriting the table at once handles chains such as 19 -> 20 and 20 -> 21.
+                dao.clearPlayEvents()
+                if (moved.isNotEmpty()) dao.addPlayEvents(moved)
+            }
+            mediaStoreVersion?.let { dao.putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+        }
     }
 
     private fun playQueue(songs: List<SongRef>, start: SongRef, autoplay: Boolean) {
@@ -1191,8 +1214,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 isPlaying = controller.isPlaying,
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = controller.repeatMode.toAppRepeatMode(),
-                // Clear connection errors, but keep a startup recovery notice visible.
-                errorMessage = it.errorMessage?.takeIf { message -> message == store.recoveryNotice },
+                errorMessage = null,
             )
         }
         updatePlaybackPosition()
@@ -1262,6 +1284,7 @@ private fun PersistedState.toUiState() = AppUiState(
     compactLibraryRows = compactLibraryRows,
     albumSort = albumSort,
     mediaStoreVersion = mediaStoreVersion,
+    missingSongs = missingSongs,
 )
 
 private fun AppUiState.toPersisted() = PersistedState(
@@ -1281,6 +1304,7 @@ private fun AppUiState.toPersisted() = PersistedState(
     compactLibraryRows = compactLibraryRows,
     albumSort = albumSort,
     mediaStoreVersion = mediaStoreVersion,
+    missingSongs = missingSongs,
 )
 
 private fun Int.toAppRepeatMode(): RepeatMode = when (this) {
