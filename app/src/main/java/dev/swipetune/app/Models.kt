@@ -14,7 +14,18 @@ data class SongRef(
     val trackNumber: Int = 0,
     val discNumber: Int = 0,
     val edit: SongEdit? = null,
+    /** The album's credited artist (ALBUMARTIST tag). Blank when the file doesn't carry one. */
+    val albumArtist: String = "",
 )
+
+/**
+ * Identifies an album. Two albums with the same title by different album artists stay apart;
+ * a compilation stays together because its tracks share one album artist. Without an
+ * album-artist tag, albums are grouped by title alone.
+ */
+internal fun albumKey(album: String, albumArtist: String) = "${album.trim().lowercase()}|${albumArtist.trim().lowercase()}"
+
+internal val SongRef.albumGroupKey get() = albumKey(album, albumArtist)
 
 data class TrackMetadata(
     val title: String,

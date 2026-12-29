@@ -190,10 +190,10 @@ interface LibraryDao {
     @Query("SELECT * FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') AND (title LIKE '%' || :query || '%' OR artistDisplay LIKE '%' || :query || '%' OR albumTitle LIKE '%' || :query || '%') ORDER BY titleSort LIMIT :limit")
     suspend fun searchTracks(query: String, limit: Int = 200): List<TrackEntity>
 
-    @Query("SELECT albumKey, albumTitle AS title, artistDisplay AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY albumKey ORDER BY title COLLATE NOCASE")
+    @Query("SELECT albumKey, albumTitle AS title, CASE WHEN COUNT(DISTINCT artistDisplay) > 1 THEN 'Various artists' ELSE MAX(artistDisplay) END AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY albumKey ORDER BY title COLLATE NOCASE")
     fun observeAlbums(): Flow<List<AlbumSummary>>
 
-    @Query("SELECT albumKey, albumTitle AS title, artistDisplay AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY albumKey ORDER BY title COLLATE NOCASE")
+    @Query("SELECT albumKey, albumTitle AS title, CASE WHEN COUNT(DISTINCT artistDisplay) > 1 THEN 'Various artists' ELSE MAX(artistDisplay) END AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY albumKey ORDER BY title COLLATE NOCASE")
     suspend fun albumsOnce(): List<AlbumSummary>
 
     @Query("SELECT artistDisplay AS artist, COUNT(*) AS trackCount, COUNT(DISTINCT albumKey) AS albumCount FROM tracks WHERE missing = 0 AND uri NOT IN (SELECT trackUri FROM review_decisions WHERE decision = 'REJECTED') GROUP BY artistDisplay ORDER BY artist COLLATE NOCASE")
@@ -327,7 +327,7 @@ internal fun SongRef.toEntity(source: String, indexedAt: Long): TrackEntity = Tr
     titleSort = title.lowercase(),
     artistDisplay = artist,
     albumTitle = album,
-    albumKey = "${album.lowercase()}|${artist.lowercase()}",
+    albumKey = albumGroupKey,
     folderName = folderName,
     folderPath = folderName,
     genreDisplay = genre,

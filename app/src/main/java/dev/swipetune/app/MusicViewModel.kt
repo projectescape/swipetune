@@ -643,7 +643,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             changes.values.forEach { song ->
                 database.libraryDao().updateSong(song.uri, song.title, song.title.lowercase(), song.artist, song.album,
-                    "${song.album.trim().lowercase()}|${song.artist.trim().lowercase()}", song.trackNumber, song.discNumber)
+                    song.albumGroupKey, song.trackNumber, song.discNumber)
             }
         }
     }

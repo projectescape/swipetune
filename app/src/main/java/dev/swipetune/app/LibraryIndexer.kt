@@ -40,6 +40,7 @@ class LibraryIndexer(
         enriched: List<IndexedTrack> = emptyList(),
     ) {
         val enrichedByUri = enriched.associateBy { it.song.uri }
+        val albumArtists = songs.associate { it.albumGroupKey to it.albumArtist }
         val tracks = songs.map { song ->
             val detail = enrichedByUri[song.uri]
             song.toEntity(source, scanStartedMs).copy(
@@ -47,7 +48,7 @@ class LibraryIndexer(
                 sizeBytes = detail?.sizeBytes ?: 0,
                 dateModifiedMs = detail?.dateModifiedMs ?: 0,
                 mediaStoreId = detail?.mediaStoreId,
-                albumKey = albumKey(song.album, song.artist),
+                albumKey = song.albumGroupKey,
                 artworkKey = detail?.mediaStoreId?.let { "mediastore:$it" },
             )
         }
@@ -57,11 +58,12 @@ class LibraryIndexer(
             delta.missing.chunked(SQL_BATCH).forEach { dao.markMissing(source, it) }
             if (delta.changed.isEmpty()) return@withTransaction
             dao.upsertTracks(delta.changed)
-            val credits = delta.changed.associate { it.uri to splitArtists(it.artistDisplay) }
+            val credits = delta.changed.associate { it.uri to splitArtistCredits(it.artistDisplay) }
             val artists = credits.values.flatten().distinctBy(::normalKey)
                 .map { ArtistEntity(normalKey(it), it, it.lowercase()) }
             val albums = delta.changed.distinctBy { it.albumKey }.map {
-                AlbumEntity(it.albumKey, it.albumTitle, it.albumTitle.lowercase(), it.artistDisplay)
+                AlbumEntity(it.albumKey, it.albumTitle, it.albumTitle.lowercase(),
+                    albumArtists[it.albumKey].orEmpty().ifBlank { it.artistDisplay })
             }
             dao.upsertArtists(artists)
             dao.upsertAlbums(albums)
@@ -95,7 +97,7 @@ class LibraryIndexer(
                 "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE",
             )
         val result = if (Build.VERSION.SDK_INT >= 30) {
-            val withGenre = projection + MediaStore.Audio.Media.GENRE
+            val withGenre = projection + MediaStore.Audio.Media.GENRE + MediaStore.Audio.Media.ALBUM_ARTIST
             try {
                 query(withGenre + MediaStore.Audio.Media.CD_TRACK_NUMBER + MediaStore.Audio.Media.DISC_NUMBER)
             } catch (_: IllegalArgumentException) {
@@ -105,6 +107,7 @@ class LibraryIndexer(
         return buildList {
             checkNotNull(result) { "Music is temporarily unavailable. Try scanning again." }.use { cursor ->
                 val genreIndex = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Audio.Media.GENRE) else -1
+                val albumArtistIndex = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM_ARTIST) else -1
                 val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val fileIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
                 val titleIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
@@ -138,6 +141,8 @@ class LibraryIndexer(
                         durationMs = cursor.getLong(durationIndex),
                         trackNumber = trackNumber,
                         discNumber = discNumber,
+                        albumArtist = albumArtistIndex.takeIf { it >= 0 }?.let(cursor::getString)?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "<unknown>" }.orEmpty(),
                     )
                     add(
                         IndexedTrack(
@@ -159,14 +164,7 @@ class LibraryIndexer(
         return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun splitArtists(display: String): List<String> = display
-        .split(ARTIST_SEPARATOR)
-        .map(String::trim)
-        .filter(String::isNotBlank)
-        .ifEmpty { listOf("Unknown artist") }
-
     private fun normalKey(value: String): String = value.trim().lowercase()
-    private fun albumKey(album: String, artist: String): String = "${normalKey(album)}|${normalKey(artist)}"
 
     private data class IndexedTrack(
         val song: SongRef,
@@ -180,7 +178,6 @@ class LibraryIndexer(
     private companion object {
         // Older Android SQLite builds only permit 999 bind parameters per statement.
         const val SQL_BATCH = 900
-        val ARTIST_SEPARATOR = Regex("\\s*(?:;|,|&| feat\\.? | featuring )\\s*", RegexOption.IGNORE_CASE)
         const val MEDIA_STORE_ROOT = "content://media/external/audio/media"
         const val MEDIA_STORE_SOURCE = "media_store"
     }
@@ -196,3 +193,13 @@ internal fun indexChanges(previous: List<TrackEntity>, incoming: List<TrackEntit
     }
     return IndexChanges(changed, remaining.keys.toList())
 }
+
+// Split only on unambiguous credit separators. Commas and "&" are part of many real names
+// ("Simon & Garfunkel", "Earth, Wind & Fire", "Tyler, The Creator").
+private val ARTIST_SEPARATOR = Regex("\\s*;\\s*|\\s+(?:feat\\.?|ft\\.|featuring)\\s+", RegexOption.IGNORE_CASE)
+
+internal fun splitArtistCredits(display: String): List<String> = display
+    .split(ARTIST_SEPARATOR)
+    .map(String::trim)
+    .filter(String::isNotBlank)
+    .ifEmpty { listOf("Unknown artist") }

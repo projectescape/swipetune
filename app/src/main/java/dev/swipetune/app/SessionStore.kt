@@ -41,6 +41,7 @@ class SessionStore(context: Context) {
                         put("title", song.title)
                         put("artist", song.artist)
                         put("album", song.album)
+                        put("albumArtist", song.albumArtist)
                         put("folderName", song.folderName)
                         put("genre", song.genre)
                         put("durationMs", song.durationMs)
@@ -167,6 +168,7 @@ private fun JSONArray?.toSongList(): List<SongRef> = buildList {
                 discNumber = item.optInt("discNumber", 0),
                 trackNumber = item.optInt("trackNumber", 0),
                 edit = item.optJSONObject("edit")?.let(SongEdit::read),
+                albumArtist = item.optString("albumArtist"),
             ),
         )
     }
