@@ -61,6 +61,13 @@ data class TrackEntity(
     @ColumnInfo(defaultValue = "") val albumArtist: String = "",
     /** [SongEdit] as JSON: the original tags of a song edited in SwipeTune. */
     val editJson: String? = null,
+    /**
+     * Set only on a [missing] row whose details are one of [PersistedState.missingSongs]: an absent
+     * song that still carries user data, kept so the file can be checked before that data is applied
+     * again. Other missing rows may describe whatever file once had the URI, so they are never used
+     * as evidence. SessionStore keeps this set exactly equal to the saved state's list.
+     */
+    @ColumnInfo(defaultValue = "0") val keptMissing: Boolean = false,
 )
 
 /** The one place that decides which tracks the library shows: present and not rejected in Review. */
@@ -165,6 +172,12 @@ data class PlayEventEntity(
     val source: String,
 )
 
+/**
+ * MediaStore database the `play_events` track URIs belong to, once they have been matched to it.
+ * Absent: they belong to the same database as the saved library state.
+ */
+internal const val PLAY_EVENTS_MEDIA_STORE_MARKER = "play_events_media_store_version"
+
 @Entity(tableName = "app_markers")
 data class AppMarkerEntity(@PrimaryKey val key: String, val value: String)
 
@@ -180,6 +193,11 @@ data class ArtistSummary(val artist: String, val trackCount: Int, val albumCount
 data class GenreSummary(val genre: String, val trackCount: Int)
 data class FolderSummary(val folderPath: String, val folderName: String, val trackCount: Int)
 data class HistorySummary(val trackUri: String, val lastPlayedMs: Long, val playCount: Int, val listenedMs: Long)
+
+// The album's credited artist wins. Keys end in "|" when the files carry no album artist; the
+// albums row then only holds a guess, so the credit is inferred from the tracks instead.
+private const val ALBUM_CREDIT = "CASE WHEN t.albumKey NOT LIKE '%|' AND MAX(a.albumArtist) != '' THEN MAX(a.albumArtist) " +
+    "WHEN COUNT(DISTINCT t.artistDisplay) > 1 THEN 'Various artists' ELSE MAX(t.artistDisplay) END"
 
 @Dao
 interface LibraryDao {
@@ -209,10 +227,10 @@ interface LibraryDao {
     @Query("SELECT COUNT(*) FROM visible_tracks WHERE title LIKE '%' || :query || '%' OR artistDisplay LIKE '%' || :query || '%' OR albumTitle LIKE '%' || :query || '%'")
     suspend fun searchCount(query: String): Int
 
-    @Query("SELECT albumKey, albumTitle AS title, CASE WHEN COUNT(DISTINCT artistDisplay) > 1 THEN 'Various artists' ELSE MAX(artistDisplay) END AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM visible_tracks GROUP BY albumKey ORDER BY title COLLATE NOCASE")
+    @Query("SELECT t.albumKey, t.albumTitle AS title, $ALBUM_CREDIT AS artist, COUNT(*) AS trackCount, SUM(t.durationMs) AS durationMs FROM visible_tracks t LEFT JOIN albums a ON a.`key` = t.albumKey GROUP BY t.albumKey ORDER BY title COLLATE NOCASE")
     fun observeAlbums(): Flow<List<AlbumSummary>>
 
-    @Query("SELECT albumKey, albumTitle AS title, CASE WHEN COUNT(DISTINCT artistDisplay) > 1 THEN 'Various artists' ELSE MAX(artistDisplay) END AS artist, COUNT(*) AS trackCount, SUM(durationMs) AS durationMs FROM visible_tracks GROUP BY albumKey ORDER BY title COLLATE NOCASE LIMIT :limit OFFSET :offset")
+    @Query("SELECT t.albumKey, t.albumTitle AS title, $ALBUM_CREDIT AS artist, COUNT(*) AS trackCount, SUM(t.durationMs) AS durationMs FROM visible_tracks t LEFT JOIN albums a ON a.`key` = t.albumKey GROUP BY t.albumKey ORDER BY title COLLATE NOCASE LIMIT :limit OFFSET :offset")
     suspend fun albums(limit: Int, offset: Int): List<AlbumSummary>
 
     @Query("SELECT artistDisplay AS artist, COUNT(*) AS trackCount, COUNT(DISTINCT albumKey) AS albumCount FROM visible_tracks GROUP BY artistDisplay ORDER BY artist COLLATE NOCASE LIMIT :limit OFFSET :offset")
@@ -257,13 +275,32 @@ interface LibraryDao {
         "UPDATE tracks SET fileName = :fileName, title = :title, titleSort = :titleSort, artistDisplay = :artist, " +
             "albumTitle = :album, albumKey = :albumKey, albumArtist = :albumArtist, folderName = :folderName, " +
             "genreDisplay = :genre, durationMs = :durationMs, trackNumber = :trackNumber, discNumber = :discNumber, " +
-            "editJson = :editJson, missing = 0 WHERE uri = :uri",
+            "editJson = :editJson, missing = 0, keptMissing = 0 WHERE uri = :uri",
     )
     suspend fun updateSong(
         uri: String, fileName: String, title: String, titleSort: String, artist: String, album: String,
         albumKey: String, albumArtist: String, folderName: String, genre: String, durationMs: Long,
         trackNumber: Int, discNumber: Int, editJson: String?,
     ): Int
+
+    /** Stores the details of an absent song that still carries user data ([PersistedState.missingSongs]). */
+    @Query(
+        "UPDATE tracks SET fileName = :fileName, title = :title, titleSort = :titleSort, artistDisplay = :artist, " +
+            "albumTitle = :album, albumKey = :albumKey, albumArtist = :albumArtist, folderName = :folderName, " +
+            "genreDisplay = :genre, durationMs = :durationMs, trackNumber = :trackNumber, discNumber = :discNumber, " +
+            "editJson = :editJson, missing = 1, keptMissing = 1 WHERE uri = :uri",
+    )
+    suspend fun keepMissingSong(
+        uri: String, fileName: String, title: String, titleSort: String, artist: String, album: String,
+        albumKey: String, albumArtist: String, folderName: String, genre: String, durationMs: Long,
+        trackNumber: Int, discNumber: Int, editJson: String?,
+    ): Int
+
+    @Query("UPDATE tracks SET keptMissing = 0 WHERE uri IN (:uris)")
+    suspend fun releaseMissingSongs(uris: List<String>)
+
+    @Query("SELECT * FROM tracks WHERE missing = 1 AND keptMissing = 1")
+    suspend fun keptMissingTracks(): List<TrackEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertTrack(track: TrackEntity)
 
@@ -313,6 +350,8 @@ interface LibraryDao {
     @Query("SELECT * FROM app_markers WHERE `key` = :key LIMIT 1")
     suspend fun marker(key: String): AppMarkerEntity?
     @Upsert suspend fun putMarker(marker: AppMarkerEntity)
+    @Query("DELETE FROM app_markers WHERE `key` = :key")
+    suspend fun deleteMarker(key: String)
     @Query("SELECT `key` FROM app_markers WHERE `key` LIKE 'keep-pair/%'")
     suspend fun keptPairs(): List<String>
     @Query("DELETE FROM app_markers WHERE `key` LIKE 'keep-pair/%'")
@@ -394,6 +433,8 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE `tracks` ADD COLUMN `albumArtist` TEXT NOT NULL DEFAULT ''")
         db.execSQL("ALTER TABLE `tracks` ADD COLUMN `editJson` TEXT")
+        // No v1 row is known to describe the file its user data was for, so none starts out kept.
+        db.execSQL("ALTER TABLE `tracks` ADD COLUMN `keptMissing` INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE `playlists` ADD COLUMN `position` INTEGER NOT NULL DEFAULT 0")
 
         // Never written by any version: genres were always read from tracks.genreDisplay,

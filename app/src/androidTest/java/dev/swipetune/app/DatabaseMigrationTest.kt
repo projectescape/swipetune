@@ -39,11 +39,13 @@ class DatabaseMigrationTest {
 
         // Validates every table, index, foreign key and the view against 2.json.
         helper.runMigrationsAndValidate(name, 2, true, MIGRATION_1_2).use { db ->
-            db.query("SELECT uri, albumArtist, editJson FROM tracks ORDER BY uri").use { c ->
+            db.query("SELECT uri, albumArtist, editJson, keptMissing FROM tracks ORDER BY uri").use { c ->
                 assertEquals(3, c.count)
                 c.moveToFirst()
                 assertEquals("", c.getString(1))
                 assertEquals(true, c.isNull(2))
+                // No v1 row is evidence of which file a decision was for.
+                repeat(c.count) { c.moveToPosition(it); assertEquals(0, c.getInt(3)) }
             }
             db.query("SELECT uri FROM visible_tracks").use { c ->
                 assertEquals(1, c.count)

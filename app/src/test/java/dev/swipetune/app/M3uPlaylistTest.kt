@@ -58,6 +58,87 @@ class M3uPlaylistTest {
     }
 
     @Test
+    fun ranksDuplicateNamesByTrailingFolders() {
+        val library = listOf(
+            SongRef("content://media/1", "01.mp3"),
+            SongRef("content://media/2", "01.mp3"),
+            SongRef("content://media/3", "02.mp3"),
+            SongRef("content://media/4", "02.mp3"),
+        )
+        val matcher = M3uMatcher(
+            library,
+            mapOf(
+                "content://media/1" to "Music/Artist/Album/01.mp3",
+                "content://media/2" to "Music/Other/Album/01.mp3",
+                "content://media/3" to "Music/A/Album/02.mp3",
+                "content://media/4" to "Backup/A/Album/02.mp3",
+            ),
+        )
+        // Different root folder: the longest run of matching parents still picks one track.
+        assertEquals("content://media/1", matcher.match("D:/Collection/Artist/Album/01.mp3"))
+        assertEquals("content://media/2", matcher.match("Other/Album/01.mp3"))
+        // Tie on the longest run.
+        assertNull(matcher.match("D:/Collection/Album/01.mp3"))
+        assertNull(matcher.match("Collection/A/Album/02.mp3"))
+        // A shared file name with no common parent folder.
+        assertNull(matcher.match("Elsewhere/01.mp3"))
+        assertEquals("content://media/4", matcher.match("/storage/emulated/0/Backup/A/Album/02.mp3"))
+    }
+
+    @Test
+    fun entriesDropByteOrderMarkAndComments() {
+        val lines = listOf("\uFEFF#EXTM3U", "#EXTINF:1,A - B", "  Music/a.mp3  ", "", "# note")
+        assertEquals(listOf("Music/a.mp3"), M3uPaths.entries(lines))
+        assertEquals(listOf("Music/a.mp3"), M3uPaths.entries(listOf("\uFEFFMusic/a.mp3")))
+    }
+
+    @Test
+    fun documentLocationReadsVolumeAndPath() {
+        assertEquals(M3uPaths.Location("primary", "Playlists/Mix.m3u8"), M3uPaths.documentLocation("primary:Playlists/Mix.m3u8"))
+        assertEquals(M3uPaths.Location("1a2b-3c4d", "Music/a.mp3"), M3uPaths.documentLocation("1A2B-3C4D:Music/a.mp3"))
+        assertEquals(M3uPaths.Location("primary", "Documents/Mix.m3u8"), M3uPaths.documentLocation("home:Mix.m3u8"))
+        assertEquals(
+            M3uPaths.Location("primary", "Download/Mix.m3u8"),
+            M3uPaths.documentLocation("raw:/storage/emulated/0/Download/Mix.m3u8"),
+        )
+        assertNull(M3uPaths.documentLocation("msf:42"))
+        assertEquals("primary", M3uPaths.mediaStoreVolume("external_primary"))
+        assertEquals("1a2b-3c4d", M3uPaths.mediaStoreVolume("1a2b-3c4d"))
+    }
+
+    @Test
+    fun exportPathsAreRelativeToThePlaylistFolder() {
+        val song = M3uPaths.Location("primary", "Music/Album/01 Song.mp3")
+        fun at(path: String, volume: String = "primary") = M3uPaths.relativeTo(song, M3uPaths.Location(volume, path))
+        // Same folder.
+        assertEquals("01 Song.mp3", at("Music/Album/Mix.m3u8"))
+        // Sibling folder, as in the review: Playlists/ beside Music/.
+        assertEquals("../Music/Album/01 Song.mp3", at("Playlists/Mix.m3u8"))
+        // Nested deeper, at the root, and in a parent of the track.
+        assertEquals("../../Music/Album/01 Song.mp3", at("Playlists/Road/Mix.m3u8"))
+        assertEquals("Music/Album/01 Song.mp3", at("Mix.m3u8"))
+        assertEquals("Album/01 Song.mp3", at("music/Mix.m3u8"))
+        // Different volume: the caller falls back to a storage-root path.
+        assertNull(at("Playlists/Mix.m3u8", "1a2b-3c4d"))
+    }
+
+    @Test
+    fun importResolvesEntriesAgainstThePlaylistFolder() {
+        val playlist = M3uPaths.Location("primary", "Playlists/Mix.m3u8")
+        assertEquals("Music/Album/01 Song.mp3", M3uPaths.resolve("../Music/Album/01 Song.mp3", playlist))
+        assertEquals("Playlists/a.mp3", M3uPaths.resolve("./a.mp3", playlist))
+        assertEquals("Music/a.mp3", M3uPaths.resolve("..\\Music\\a.mp3", playlist))
+        // Past the root, absolute, foreign, or unknown location: leave it to suffix matching.
+        assertNull(M3uPaths.resolve("../../Music/a.mp3", playlist))
+        assertNull(M3uPaths.resolve("/storage/emulated/0/Music/a.mp3", playlist))
+        assertNull(M3uPaths.resolve("C:\\Music\\a.mp3", playlist))
+        assertNull(M3uPaths.resolve("../Music/a.mp3", null))
+        // Both export styles reach the same track through the matcher.
+        assertEquals("content://media/1", M3uPaths.resolve("../Music/Album A/01 Song.mp3", playlist)?.let(matcher::match))
+        assertEquals("content://media/1", M3uPaths.resolve("Music/Album A/01 Song.mp3", playlist)?.let(matcher::match))
+    }
+
+    @Test
     fun uniqueNameAppendsCounter() {
         assertEquals("Road trip", M3uPaths.uniqueName("Road trip", listOf("Gym")))
         assertEquals("Road trip (2)", M3uPaths.uniqueName("Road trip", listOf("road TRIP")))

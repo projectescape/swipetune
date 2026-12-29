@@ -1,6 +1,8 @@
 package dev.swipetune.app
 
 import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -152,7 +154,7 @@ class SpotifySorterTest {
         var failOn: String? = null
         var timeoutAfterAdd = false
         var posts = 0
-        override suspend fun playlist(id: String) = SpotifyPlaylistContents((revisions[id] ?: 0).toString(), entries.getValue(id).toList())
+        override suspend fun playlist(id: String, fresh: Boolean) = SpotifyPlaylistContents((revisions[id] ?: 0).toString(), entries.getValue(id).toList())
         override suspend fun add(id: String, uri: String, position: Int?): String {
             if (id == failOn) error("Network unavailable")
             posts++
@@ -347,5 +349,73 @@ class SpotifySorterTest {
         assertEquals(1, resumed.cursor)
         assertFalse(resumed.last!!.mutations.single().changed)
         assertNotNull(resumed.note)
+    }
+
+    /** An in-memory Spotify with snapshot semantics, behind the real [SpotifyApi]. */
+    private class FakeSpotify(val lists: MutableMap<String, MutableList<String>>, private val destinations: Set<String>) : SpotifyHttp {
+        private val revisions = mutableMapOf<String, Int>()
+        /** Runs after the client read the playlist and before the server applies its POST. */
+        var beforePost: (String) -> Unit = {}
+        val writes = mutableListOf<String>()
+        val unauthorizedDeletes = mutableListOf<String>()
+
+        fun snapshot(id: String) = "$id@${revisions[id] ?: 0}"
+        fun edit(id: String, change: MutableList<String>.() -> Unit) {
+            lists.getValue(id).change()
+            revisions[id] = (revisions[id] ?: 0) + 1
+        }
+
+        @Synchronized override fun send(url: String, method: String, body: String?, token: String?, contentType: String): SpotifyResponse {
+            assertEquals("test-token", token)
+            val path = java.net.URI(url).path.removePrefix("/v1/playlists/").split("/")
+            val id = path[0]
+            val items = lists.getValue(id)
+            val json = when {
+                method == "GET" && path.size == 1 -> JSONObject().put("snapshot_id", snapshot(id))
+                method == "GET" -> JSONObject().put("offset", 0).put("total", items.size)
+                    .put("items", JSONArray(items.map { JSONObject().put("item", JSONObject().put("uri", it)) }))
+                method == "POST" -> {
+                    beforePost(id)
+                    val request = JSONObject(body!!)
+                    val uri = request.getJSONArray("uris").getString(0)
+                    writes += "POST $id $uri"
+                    edit(id) { add(if (request.has("position")) request.getInt("position") else size, uri) }
+                    JSONObject().put("snapshot_id", snapshot(id))
+                }
+                method == "DELETE" -> {
+                    val uri = JSONObject(body!!).getJSONArray("items").getJSONObject(0).getString("uri")
+                    writes += "DELETE $id $uri"
+                    if (destinations.any { uri !in lists.getValue(it) }) unauthorizedDeletes += uri
+                    edit(id) { removeAll { it == uri } }
+                    JSONObject().put("snapshot_id", snapshot(id))
+                }
+                else -> error("Unexpected $method $url")
+            }
+            return SpotifyResponse(200, json.toString())
+        }
+    }
+
+    private class MemoryCredentials : CredentialStore {
+        private var root = JSONObject().put("access_token", "test-token").put("refresh_token", "refresh")
+            .put("expires_at", Long.MAX_VALUE / 2)
+        override fun read() = JSONObject(root.toString())
+        override fun write(value: JSONObject) { root = value }
+    }
+
+    @Test fun concurrentDestinationEditCannotLeaveAMovedSongInNeitherPlaylist() = runTest {
+        val a = track; val b = track.copy(uri = "spotify:track:two")
+        val server = FakeSpotify(mutableMapOf("source" to mutableListOf(a.uri, b.uri), "rock" to mutableListOf(b.uri)), setOf("rock"))
+        // Another client removes B after the destination read but before our POST of A.
+        server.beforePost = { id -> server.beforePost = {}; server.edit(id) { remove(b.uri) } }
+        val sorter = SpotifySorter(SpotifyApi(MemoryCredentials(), server)) {}
+        var s = session(remove = true).copy(destinations = listOf(SpotifyPlaylist("rock", "Rock")), tracks = listOf(a, b))
+        s = sorter.decide(s, setOf("rock"), false)
+        s = sorter.decide(s, setOf("rock"), false)
+        assertEquals(2, s.cursor)
+        assertTrue(server.unauthorizedDeletes.isEmpty())
+        for (uri in listOf(a.uri, b.uri)) assertTrue(uri in server.lists.getValue("rock") || uri in server.lists.getValue("source"))
+        assertEquals(listOf("POST rock ${a.uri}", "DELETE source ${a.uri}", "POST rock ${b.uri}", "DELETE source ${b.uri}"), server.writes)
+        assertEquals(listOf(a.uri, b.uri), server.lists["rock"])
+        assertTrue(server.lists.getValue("source").isEmpty())
     }
 }

@@ -31,7 +31,8 @@ class LyricsRepository(private val context: Context) {
 }
 
 private val TIMESTAMP = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
-private val ID_TAG = Regex("\\[([A-Za-z#]+):(.*)]")
+// Only the standard LRC ID tags. A plain bracketed heading such as "[Verse: Singer A]" is a lyric.
+private val ID_TAG = Regex("\\[(ar|al|ti|au|lr|length|by|offset|re|tool|ve|version|la|#):(.*)]", RegexOption.IGNORE_CASE)
 
 /**
  * Parses LRC lyrics: repeated timestamps (`[00:12.00][01:30.00]Chorus`) give one line per

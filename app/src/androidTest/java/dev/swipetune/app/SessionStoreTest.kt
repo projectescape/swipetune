@@ -104,6 +104,33 @@ class SessionStoreTest {
         assertEquals(songs.drop(1).toSet(), afterDelete.songs.toSet())
     }
 
+    @Test fun missingSongsAreStoredExactly() = runBlocking {
+        val store = SessionStore(context, database)
+        val empty = store.load()
+        val here = SongRef("u1", "one.mp3")
+        val away = SongRef("u2", "two.mp3", title = "Two", artist = "B", durationMs = 5_000)
+        val library = empty.copy(songs = listOf(here, away), decisions = mapOf(away.uri to ReviewDecision.REJECTED), mediaStoreVersion = "v")
+        store.write(empty, library)
+        // A scan no longer finds u2: its row stays, marked missing, and keeps its details for the rejection.
+        val absent = reconcileLibrary(library, listOf(here), null, "v")
+        assertEquals(listOf(away), absent.missingSongs)
+        store.write(library, absent)
+        val reloaded = SessionStore(context, database).load()
+        assertEquals(absent.copy(songs = reloaded.songs), reloaded)
+        assertNull(database.libraryDao().track(away.uri))
+
+        // Details stop being kept when the state drops them, even though the row is still there.
+        val dropped = reloaded.copy(missingSongs = emptyList())
+        store.write(reloaded, dropped)
+        assertEquals(emptyList<SongRef>(), SessionStore(context, database).load().missingSongs)
+
+        // A placeholder row is created for an absent song Room never indexed.
+        val restored = dropped.copy(missingSongs = listOf(SongRef("u3", "three.mp3")), decisions = dropped.decisions + ("u3" to ReviewDecision.KEPT))
+        store.write(dropped, restored)
+        assertEquals(listOf("u3"), SessionStore(context, database).load().missingSongs.map(SongRef::uri))
+        assertNull(database.libraryDao().track("u3"))
+    }
+
     @Test fun corruptJsonKeepsWhatRoomHas() = runBlocking {
         database.libraryDao().upsertTracks(listOf(SongRef("u1", "one.mp3").toEntity("media_store", 1)))
         File(dir, SessionStore.LEGACY_FILE).writeText("{\"songs\": [")

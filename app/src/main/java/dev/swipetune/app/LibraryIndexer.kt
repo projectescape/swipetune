@@ -9,6 +9,18 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.room.withTransaction
 
+/**
+ * Index writes held back until [commit]. The tracks table also holds the saved library's song
+ * details, which the next scan compares files against before moving a rejection or other user
+ * data. Writing a new scan's details first would let a different file at a reused URI vouch for
+ * itself if the app stopped before the merged state was saved, so scans commit only after that.
+ */
+class PendingIndex internal constructor(private val writes: List<suspend () -> Unit>) {
+    suspend fun commit() = writes.forEach { it() }
+
+    operator fun plus(other: PendingIndex) = PendingIndex(writes + other.writes)
+}
+
 class LibraryIndexer(
     private val context: Context,
     private val database: SwipeTuneDatabase = SwipeTuneDatabase.get(context),
@@ -19,24 +31,34 @@ class LibraryIndexer(
         songs: List<SongRef>,
         scanStartedMs: Long,
         folderPaths: Map<String, String> = emptyMap(),
-    ) {
+    ) = prepareSafRoot(rootUri, displayName, songs, scanStartedMs, folderPaths).commit()
+
+    fun prepareSafRoot(
+        rootUri: String,
+        displayName: String,
+        songs: List<SongRef>,
+        scanStartedMs: Long,
+        folderPaths: Map<String, String> = emptyMap(),
+    ) = PendingIndex(listOf {
         index("saf:$rootUri", songs, scanStartedMs, folderPaths = folderPaths)
         database.libraryDao().putRoot(
             ScanRootEntity(rootUri, displayName, "saf", lastScanMs = System.currentTimeMillis()),
         )
-    }
+    })
 
-    suspend fun indexMediaStoreIfPermitted(transform: (SongRef) -> SongRef? = { it }): List<SongRef> {
-        if (!hasMediaPermission()) return emptyList()
+    /** Reads MediaStore now; the returned index is written by [PendingIndex.commit]. */
+    fun scanMediaStoreIfPermitted(transform: (SongRef) -> SongRef? = { it }): Pair<List<SongRef>, PendingIndex> {
+        if (!hasMediaPermission()) return emptyList<SongRef>() to PendingIndex(emptyList())
         val started = System.currentTimeMillis()
         val songs = queryMediaStore(started).mapNotNull { row ->
             transform(row.song)?.let { row.copy(song = it) }
         }
-        index(MEDIA_STORE_SOURCE, songs.map(IndexedTrack::song), started, songs)
-        database.libraryDao().putRoot(
-            ScanRootEntity(MEDIA_STORE_ROOT, "Device audio", "media_store", lastScanMs = System.currentTimeMillis()),
-        )
-        return songs.map(IndexedTrack::song)
+        return songs.map(IndexedTrack::song) to PendingIndex(listOf {
+            index(MEDIA_STORE_SOURCE, songs.map(IndexedTrack::song), started, songs)
+            database.libraryDao().putRoot(
+                ScanRootEntity(MEDIA_STORE_ROOT, "Device audio", "media_store", lastScanMs = System.currentTimeMillis()),
+            )
+        })
     }
 
     private suspend fun index(

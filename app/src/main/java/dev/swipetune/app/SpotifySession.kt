@@ -26,7 +26,8 @@ internal data class SpotifyPlaylist(val id: String, val name: String, val owned:
 internal data class SpotifyPlaylistContents(val snapshot: String, val uris: List<String>)
 
 internal interface SpotifyGateway {
-    suspend fun playlist(id: String): SpotifyPlaylistContents
+    /** [fresh] bypasses any cached contents and reads the playlist from Spotify. */
+    suspend fun playlist(id: String, fresh: Boolean = false): SpotifyPlaylistContents
     suspend fun add(id: String, uri: String, position: Int? = null): String
     suspend fun remove(id: String, uri: String, snapshot: String): String
 }
@@ -175,10 +176,11 @@ internal class SpotifySorter(private val gateway: SpotifyGateway, private val sa
         val uri = pending.decision.uri
         val op = pending.decision.mutations[index]
         // A retry can arrive days after the first addition. Do not remove the
-        // original if a destination has since lost the song.
+        // original if a destination has since lost the song. Only the destination's
+        // current contents on Spotify, never a cached copy, may authorize the removal.
         if (!op.add && !pending.undo && op.playlistId == session.sourceId) {
             for (id in pending.decision.destinations) {
-                check(uri in gateway.playlist(id).uris) { "A destination no longer contains this song. Keep it in the source or restore that entry first." }
+                check(uri in gateway.playlist(id, fresh = true).uris) { "A destination no longer contains this song. Keep it in the source or restore that entry first." }
             }
         }
         val contents = gateway.playlist(op.playlistId)
