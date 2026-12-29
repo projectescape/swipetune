@@ -139,6 +139,37 @@ class M3uPlaylistTest {
     }
 
     @Test
+    fun hashPrefixedFileNamesSurviveExportAndImport() {
+        val library = listOf(SongRef("content://media/1", "#1.mp3"), SongRef("content://media/2", "Other.mp3"))
+        val matcher = M3uMatcher(library, mapOf("content://media/1" to "Music/#1.mp3", "content://media/2" to "Music/Other.mp3"))
+        val playlist = M3uPaths.Location("primary", "Music/mix.m3u8")
+        val relative = M3uPaths.relativeTo(M3uPaths.Location("primary", "Music/#1.mp3"), playlist)!!
+        // Relative path and the bare file name fallback both get the "./" guard.
+        val text = M3uPaths.body(listOf("1,A - #1" to relative, "1,A - #1" to "#1.mp3", "1,B - Other" to "Other.mp3"), false)
+        val lines = text.lines()
+        assertEquals(listOf("./#1.mp3", "./#1.mp3", "Other.mp3"), M3uPaths.entries(lines))
+        assertEquals(
+            listOf("content://media/1", "content://media/1", "content://media/2"),
+            M3uPaths.resolveEntries(lines) { matcher.matchRelative(it, playlist) },
+        )
+        // Real comment lines are still skipped.
+        assertEquals(listOf("#EXTM3U", "#EXTINF:1,A - #1"), lines.take(2))
+        assertEquals("Other.mp3", M3uPaths.entryLine("Other.mp3"))
+    }
+
+    @Test
+    fun importKeepsRepeatsInOrder() {
+        val playlist = M3uPaths.Location("primary", "Playlists/Mix.m3u8")
+        val a = "../Music/Album A/01 Song.mp3"
+        val b = "../Music/Unique.flac"
+        val text = M3uPaths.body(listOf("1,A" to a, "1,B" to b, "1,A" to a), false)
+        assertEquals(
+            listOf("content://media/1", "content://media/3", "content://media/1"),
+            M3uPaths.resolveEntries(text.lines()) { matcher.matchRelative(it, playlist) },
+        )
+    }
+
+    @Test
     fun uniqueNameAppendsCounter() {
         assertEquals("Road trip", M3uPaths.uniqueName("Road trip", listOf("Gym")))
         assertEquals("Road trip (2)", M3uPaths.uniqueName("Road trip", listOf("road TRIP")))
