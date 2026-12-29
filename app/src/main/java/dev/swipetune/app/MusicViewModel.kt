@@ -22,6 +22,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -191,10 +192,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             for (signal in saveSignal) flushSaves()
         }
+        // Room couldn't open: touching it again (even to observe) fails the same way, on the main thread.
+        if (savesDisabled) return
         viewModelScope.launch {
-            database.libraryDao().observeRecent().collect { history ->
-                _state.update { it.copy(recentHistory = history) }
-            }
+            database.libraryDao().observeRecent()
+                .catch { error -> android.util.Log.e("SwipeTune", "Couldn't read listening history", error) }
+                .collect { history -> _state.update { it.copy(recentHistory = history) } }
         }
     }
 
@@ -1058,6 +1061,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val old = _state.value
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
         val saved = old.toPersisted()
+        // Not while Room is unreadable: the merged state won't be saved, so nothing may move history or lyrics.
+        if (savesDisabled) return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
         if (idsTrusted(saved, mediaStoreVersion)) {
             followLyrics(null, firstMatch = false)
             return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
