@@ -34,6 +34,8 @@ internal class LibraryScanner(
     private var mediaStoreRescanJob: Job? = null
     private var lastForegroundRefreshMs = 0L
     private val scanLock = Mutex()
+    // A MediaStore change that arrives mid-scan may not be in that scan's results; rescan after it.
+    private var rescanRequested = false
     private val mediaStoreObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
             mediaStoreRescanJob?.cancel()
@@ -50,7 +52,7 @@ internal class LibraryScanner(
             state.update { it.copy(isScanning = true, errorMessage = null, statusMessage = "Adding folder…") }
             runCatching {
                 val songs = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, state.value.songs) }
-                mergeScannedLibrary(songs, uri.toString(), repository.mediaStoreVersion())
+                mergeScannedLibrary(songs, uri.toString(), mediaStoreVersion())
             }.onSuccess { persisted ->
                 writer.saveAndShow(persisted)
                 state.update {
@@ -61,12 +63,17 @@ internal class LibraryScanner(
                     it.copy(isScanning = false, statusMessage = null, errorMessage = error.message ?: "Could not scan folder")
                 }
             }
-        } }
+        }
+        runRequestedRescan() }
     }
 
     fun scanDeviceLibrary(announce: Boolean) {
-        if (state.value.isScanning || scanLock.isLocked) return
+        if (state.value.isScanning || scanLock.isLocked) {
+            rescanRequested = true
+            return
+        }
         scope.launch { scanLock.withLock {
+            rescanRequested = false
             state.update {
                 it.copy(
                     isScanning = true,
@@ -80,7 +87,7 @@ internal class LibraryScanner(
                 }
                 repository.resetArtworkMisses()
                 val current = state.value
-                val version = repository.mediaStoreVersion()
+                val version = mediaStoreVersion()
                 if (songs == current.songs && version == current.mediaStoreVersion) null
                 else mergeScannedLibrary(songs, current.folderUri, version)
             }.onSuccess { persisted ->
@@ -96,8 +103,18 @@ internal class LibraryScanner(
                     it.copy(isScanning = false, statusMessage = null, errorMessage = error.message ?: "Could not index device music")
                 }
             }
-        } }
+        }
+        runRequestedRescan() }
     }
+
+    private fun runRequestedRescan() {
+        if (!rescanRequested) return
+        rescanRequested = false
+        scanDeviceLibrary(announce = false)
+    }
+
+    // MediaStore.getVersion is a call into another process; keep it off the main thread.
+    private suspend fun mediaStoreVersion() = withContext(Dispatchers.IO) { repository.mediaStoreVersion() }
 
     fun onAppForeground() {
         startObservingDeviceLibrary()

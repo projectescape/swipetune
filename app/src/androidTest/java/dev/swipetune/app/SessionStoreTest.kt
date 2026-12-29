@@ -57,7 +57,10 @@ class SessionStoreTest {
         File(dir, SessionStore.LEGACY_FILE).writeText(json)
 
         val loaded = SessionStore(context, database).load()
-        val expected = parsePersistedState(json)
+        // u1's real folder path comes from the earlier scan; the v1 JSON never stored paths.
+        val expected = parsePersistedState(json).let { state ->
+            state.copy(songs = state.songs.map { if (it.uri == "u1") it.copy(folderPath = "Music/Rock") else it })
+        }
         assertEquals(expected.songs.toSet(), loaded.songs.toSet())
         assertEquals(expected.copy(songs = loaded.songs), loaded)
         assertFalse(File(dir, SessionStore.LEGACY_FILE).exists())

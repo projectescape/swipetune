@@ -34,13 +34,14 @@ internal class DeletionFlow(
 
     fun requestDeleteSongs(songs: List<SongRef>) {
         if (state.value.isDeleting || songs.isEmpty()) return
-        if (state.value.mediaStoreVersion != repository.mediaStoreVersion()) {
-            // Restored or rebuilt state hasn't been matched to this device's files yet.
-            state.update { it.copy(errorMessage = "SwipeTune is still matching your library to the files on this device. Try again after the scan.") }
-            scanner.scanDeviceLibrary(announce = true)
-            return
-        }
         scope.launch {
+            // MediaStore.getVersion is a call into another process; keep it off the main thread.
+            if (state.value.mediaStoreVersion != withContext(Dispatchers.IO) { repository.mediaStoreVersion() }) {
+                // Restored or rebuilt state hasn't been matched to this device's files yet.
+                state.update { it.copy(errorMessage = "SwipeTune is still matching your library to the files on this device. Try again after the scan.") }
+                scanner.scanDeviceLibrary(announce = true)
+                return@launch
+            }
             val distinct = songs.distinctBy(SongRef::uri)
             state.update { it.copy(isDeleting = true, statusMessage = "Preparing deletion…", errorMessage = null) }
             val direct = withContext(Dispatchers.IO) {
