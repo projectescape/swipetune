@@ -213,7 +213,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isScanning = true, errorMessage = null, statusMessage = "Adding folder…") }
             runCatching {
                 val songs = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, _state.value.songs) }
-                mergeScannedLibrary(songs, uri.toString())
+                mergeScannedLibrary(songs, uri.toString(), repository.mediaStoreVersion())
             }.onSuccess { persisted ->
                 saveAndShow(persisted)
                 _state.update {
@@ -243,7 +243,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 repository.resetArtworkMisses()
                 val current = _state.value
-                if (songs == current.songs) null else mergeScannedLibrary(songs, current.folderUri)
+                val version = repository.mediaStoreVersion()
+                if (songs == current.songs && version == current.mediaStoreVersion) null
+                else mergeScannedLibrary(songs, current.folderUri, version)
             }.onSuccess { persisted ->
                 if (persisted != null) saveAndShow(persisted)
                 _state.update {
@@ -817,6 +819,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             statusMessage = "Backup restored",
                         )
                     }
+                    // Match the restored songs to this device's files right away.
+                    scanDeviceLibrary(announce = false)
                 }
                 .onFailure { error -> _state.update { it.copy(statusMessage = null, errorMessage = error.message ?: "Could not restore backup") } }
         }
@@ -872,6 +876,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun requestDeleteSongs(songs: List<SongRef>) {
         if (_state.value.isDeleting || songs.isEmpty()) return
+        if (_state.value.mediaStoreVersion != repository.mediaStoreVersion()) {
+            // Restored or rebuilt state hasn't been matched to this device's files yet.
+            _state.update { it.copy(errorMessage = "SwipeTune is still matching your library to the files on this device. Try again after the scan.") }
+            scanDeviceLibrary(announce = true)
+            return
+        }
         viewModelScope.launch {
             val distinct = songs.distinctBy(SongRef::uri)
             _state.update { it.copy(isDeleting = true, statusMessage = "Preparing deletion…", errorMessage = null) }
@@ -1001,10 +1011,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         sessionSaves.trySend(persisted)
     }
 
-    private fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?): PersistedState {
+    private fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?, mediaStoreVersion: String?): PersistedState {
         val old = _state.value
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
-        return reconcileLibrary(old.toPersisted(), songs, folderUri)
+        return reconcileLibrary(old.toPersisted(), songs, folderUri, mediaStoreVersion)
     }
 
     private fun playQueue(songs: List<SongRef>, start: SongRef, autoplay: Boolean) {
@@ -1245,6 +1255,7 @@ private fun PersistedState.toUiState() = AppUiState(
     expressiveMotion = expressiveMotion,
     compactLibraryRows = compactLibraryRows,
     albumSort = albumSort,
+    mediaStoreVersion = mediaStoreVersion,
 )
 
 private fun AppUiState.toPersisted() = PersistedState(
@@ -1263,6 +1274,7 @@ private fun AppUiState.toPersisted() = PersistedState(
     expressiveMotion = expressiveMotion,
     compactLibraryRows = compactLibraryRows,
     albumSort = albumSort,
+    mediaStoreVersion = mediaStoreVersion,
 )
 
 private fun Int.toAppRepeatMode(): RepeatMode = when (this) {

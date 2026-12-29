@@ -78,6 +78,7 @@ class SessionStore(context: Context) {
             put("artworkAtmosphere", state.artworkAtmosphere)
             put("expressiveMotion", state.expressiveMotion)
             put("albumSort", state.albumSort.name)
+            put("mediaStoreVersion", state.mediaStoreVersion ?: "")
             put("compactLibraryRows", state.compactLibraryRows)
         }
         val output = file.startWrite()
@@ -143,6 +144,7 @@ internal fun parsePersistedState(text: String, strict: Boolean = false): Persist
         expressiveMotion = root.optBoolean("expressiveMotion", true),
         albumSort = AlbumSort.entries.firstOrNull { it.name == root.optString("albumSort") } ?: AlbumSort.TRACK,
         compactLibraryRows = root.optBoolean("compactLibraryRows", false),
+        mediaStoreVersion = root.optString("mediaStoreVersion").takeIf(String::isNotBlank),
     )
 }
 

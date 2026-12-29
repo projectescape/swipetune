@@ -72,6 +72,8 @@ class MusicRepository(private val context: Context) {
         return song.withEditsFrom(prior, context.fileVersion(song.uri)?.stamp)
     }
 
+    fun mediaStoreVersion(): String? = runCatching { MediaStore.getVersion(context) }.getOrNull()
+
     fun metadata(song: SongRef) = TrackMetadata(song.title, song.artist, song.album, artwork(song))
 
     private val SongRef.artKey get() = edit?.cover?.let { "edition:$it" } ?: uri

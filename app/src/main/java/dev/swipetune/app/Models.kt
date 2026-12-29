@@ -62,6 +62,8 @@ data class PersistedState(
     val expressiveMotion: Boolean = true,
     val compactLibraryRows: Boolean = false,
     val albumSort: AlbumSort = AlbumSort.TRACK,
+    /** MediaStore database the saved content:// IDs belong to. IDs from another database mean other files. */
+    val mediaStoreVersion: String? = null,
 )
 
 data class AppUiState(
@@ -93,6 +95,7 @@ data class AppUiState(
     val expressiveMotion: Boolean = true,
     val compactLibraryRows: Boolean = false,
     val albumSort: AlbumSort = AlbumSort.TRACK,
+    val mediaStoreVersion: String? = null,
     val playbackPreferences: PlaybackPreferences = PlaybackPreferences(),
     val recentHistory: List<HistorySummary> = emptyList(),
     val lyrics: List<LyricLine> = emptyList(),
