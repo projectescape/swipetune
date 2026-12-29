@@ -23,7 +23,6 @@ import kotlinx.coroutines.withContext
 internal class PlaybackController(
     private val scope: CoroutineScope,
     private val state: MutableStateFlow<AppUiState>,
-    private val store: SessionStore,
     private val repository: MusicRepository,
     private val lyricsRepository: LyricsRepository,
 ) {
@@ -474,8 +473,7 @@ internal class PlaybackController(
                 isPlaying = controller.isPlaying,
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = controller.repeatMode.toAppRepeatMode(),
-                // Clear connection errors, but keep a startup recovery notice visible.
-                errorMessage = it.errorMessage?.takeIf { message -> message == store.recoveryNotice },
+                errorMessage = null,
             )
         }
         updatePlaybackPosition()

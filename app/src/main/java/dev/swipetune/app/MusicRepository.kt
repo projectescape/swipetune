@@ -48,7 +48,10 @@ class MusicRepository(private val context: Context) {
         return FolderScan(result.distinctBy(SongRef::uri).sortedBy { it.title.lowercase() }, folderPaths)
     }
 
-    suspend fun scanAndIndex(treeUri: Uri, previous: List<SongRef>): List<SongRef> {
+    /** Songs a scan found, and its index writes, to [PendingIndex.commit] once the merged library is saved. */
+    class LibraryScan(val songs: List<SongRef>, val index: PendingIndex)
+
+    fun scanAndIndex(treeUri: Uri, previous: List<SongRef>): LibraryScan {
         val started = System.currentTimeMillis()
         val old = previous.associateBy { it.uri }
         val scanned = scan(treeUri)
@@ -60,7 +63,7 @@ class MusicRepository(private val context: Context) {
                 ?.lastPathSegment?.toLongOrNull()?.let { it to song.uri }
         }.toMap()
         val redundant = mutableSetOf<String>()
-        val device = indexer.indexMediaStoreIfPermitted { song ->
+        val (device, deviceIndex) = indexer.scanMediaStoreIfPermitted { song ->
             val document = aliases[Uri.parse(song.uri).lastPathSegment?.toLongOrNull()]
             if (document != null && document in old && song.uri !in old) null
             else {
@@ -69,13 +72,14 @@ class MusicRepository(private val context: Context) {
             }
         }
         val folder = documents.filterNot { it.uri in redundant }.map { applyEdit(it, old) }
-        indexer.replaceSafRoot(treeUri.toString(), treeUri.lastPathSegment ?: "Music", folder, started, scanned.folderPaths)
-        return (folder + device).distinctBy { it.uri }.sortedBy { it.title.lowercase() }
+        val folderIndex = indexer.prepareSafRoot(treeUri.toString(), treeUri.lastPathSegment ?: "Music", folder, started, scanned.folderPaths)
+        return LibraryScan((folder + device).distinctBy { it.uri }.sortedBy { it.title.lowercase() }, deviceIndex + folderIndex)
     }
 
-    suspend fun scanDevice(previous: List<SongRef>): List<SongRef> {
+    fun scanDevice(previous: List<SongRef>): LibraryScan {
         val old = previous.filter { it.edit != null }.associateBy { it.uri }
-        return indexer.indexMediaStoreIfPermitted { applyEdit(it, old) }
+        val (songs, index) = indexer.scanMediaStoreIfPermitted { applyEdit(it, old) }
+        return LibraryScan(songs, index)
     }
 
     fun editStamp(uri: String): String? = context.fileVersion(uri)?.stamp

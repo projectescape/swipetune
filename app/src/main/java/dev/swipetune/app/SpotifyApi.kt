@@ -14,8 +14,41 @@ import java.util.concurrent.ConcurrentHashMap
 internal class SpotifyFailure(message: String) : Exception(message)
 internal data class SpotifyProfile(val account: String, val user: String, val name: String)
 
-internal class SpotifyApi(private val credentials: ServiceCredentials) : SpotifyGateway, RecordingCatalog<SpotifyTrack> {
-    // Playlist reads and writes run on Dispatchers.IO and may overlap; updates go through computeIfPresent.
+internal class SpotifyResponse(val status: Int, val body: String = "", val retryAfter: String? = null)
+
+/** The network seam. Tests run the real client against an in-memory Spotify. */
+internal fun interface SpotifyHttp {
+    fun send(url: String, method: String, body: String?, token: String?, contentType: String): SpotifyResponse
+
+    companion object {
+        val Default = SpotifyHttp { url, method, body, token, contentType ->
+            val connection = URL(url).openConnection() as HttpURLConnection
+            try {
+                connection.requestMethod = method
+                connection.connectTimeout = 15_000; connection.readTimeout = 20_000
+                connection.instanceFollowRedirects = false
+                token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
+                if (body != null) {
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", contentType)
+                    connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+                val status = connection.responseCode
+                SpotifyResponse(status,
+                    if (status in 200..299) connection.inputStream.bufferedReader().use { it.readText() } else "",
+                    connection.getHeaderField("Retry-After"))
+            } finally { connection.disconnect() }
+        }
+    }
+}
+
+internal class SpotifyApi(
+    private val credentials: CredentialStore,
+    private val http: SpotifyHttp = SpotifyHttp.Default,
+) : SpotifyGateway, RecordingCatalog<SpotifyTrack> {
+    // Reads and writes run on Dispatchers.IO and may overlap. Entries only come from a full read
+    // bracketed by matching snapshots. A write drops its entry instead of patching it: the
+    // snapshot it returns does not prove the server applied the write to our cached base.
     private val playlistCache = ConcurrentHashMap<String, SpotifyPlaylistContents>()
     private val scopes = "user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public user-modify-playback-state"
 
@@ -86,35 +119,24 @@ internal class SpotifyApi(private val credentials: ServiceCredentials) : Spotify
     private class ExpiredToken : Exception()
 
     private fun requestRaw(url: String, method: String, body: String?, token: String?, contentType: String = "application/json"): JSONObject {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.requestMethod = method
-            connection.connectTimeout = 15_000; connection.readTimeout = 20_000
-            connection.instanceFollowRedirects = false
-            token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
-            if (body != null) {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", contentType)
-                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-            val status = connection.responseCode
-            if (status == 401 && token != null) throw ExpiredToken()
-            if (status == 429) {
-                val seconds = connection.getHeaderField("Retry-After")
-                throw SpotifyFailure("Spotify’s request limit was reached. ${seconds?.let { "Try again in $it seconds." } ?: "Try again later."}")
-            }
-            if (status == 400 && url.endsWith("/api/token")) throw SpotifyFailure("Spotify couldn’t renew this login. Connect again to continue.")
-            if (status == 403 && url.contains("/player/")) throw SpotifyFailure("Playback needs Spotify Premium and an active player. You can still open this song in Spotify.")
-            if (status == 403) throw SpotifyFailure("Spotify denied access. Check playlist permissions and whether this account has access to SwipeTune.")
-            if (status == 404 && url.contains("/player/")) throw SpotifyFailure("Open Spotify and start playback on a device, then try again.")
-            if (status !in 200..299) throw SpotifyFailure("Spotify could not complete this request (HTTP $status). Try again; your session is saved.")
-            val text = connection.inputStream.bufferedReader().use { it.readText() }
-            return when {
-                text.isBlank() -> JSONObject()
-                text.trimStart().startsWith("[") -> JSONObject().put("results", JSONArray(text))
-                else -> JSONObject(text)
-            }
-        } finally { connection.disconnect() }
+        val response = http.send(url, method, body, token, contentType)
+        val status = response.status
+        if (status == 401 && token != null) throw ExpiredToken()
+        if (status == 429) {
+            val seconds = response.retryAfter
+            throw SpotifyFailure("Spotify’s request limit was reached. ${seconds?.let { "Try again in $it seconds." } ?: "Try again later."}")
+        }
+        if (status == 400 && url.endsWith("/api/token")) throw SpotifyFailure("Spotify couldn’t renew this login. Connect again to continue.")
+        if (status == 403 && url.contains("/player/")) throw SpotifyFailure("Playback needs Spotify Premium and an active player. You can still open this song in Spotify.")
+        if (status == 403) throw SpotifyFailure("Spotify denied access. Check playlist permissions and whether this account has access to SwipeTune.")
+        if (status == 404 && url.contains("/player/")) throw SpotifyFailure("Open Spotify and start playback on a device, then try again.")
+        if (status !in 200..299) throw SpotifyFailure("Spotify could not complete this request (HTTP $status). Try again; your session is saved.")
+        val text = response.body
+        return when {
+            text.isBlank() -> JSONObject()
+            text.trimStart().startsWith("[") -> JSONObject().put("results", JSONArray(text))
+            else -> JSONObject(text)
+        }
     }
 
     suspend fun profile(): SpotifyProfile = api("me").let {
@@ -169,9 +191,9 @@ internal class SpotifyApi(private val credentials: ServiceCredentials) : Spotify
             json.optJSONObject("album")?.optJSONArray("images")?.optJSONObject(0)?.optString("url").orEmpty(), json.optLong("duration_ms"))
     }
 
-    override suspend fun playlist(id: String): SpotifyPlaylistContents {
+    override suspend fun playlist(id: String, fresh: Boolean): SpotifyPlaylistContents {
         val before = api("playlists/$id?fields=snapshot_id").getString("snapshot_id")
-        playlistCache[id]?.takeIf { it.snapshot == before }?.let { return it }
+        if (!fresh) playlistCache[id]?.takeIf { it.snapshot == before }?.let { return it }
         val uris = pages("playlists/$id/items?limit=100&fields=next,items(item(uri),track(uri))") { row ->
             // Preserve unavailable-item positions so restoring a source entry uses
             // its actual Spotify index rather than a compacted index.
@@ -185,21 +207,17 @@ internal class SpotifyApi(private val credentials: ServiceCredentials) : Spotify
         return SpotifyPlaylistContents(after, uris).also { playlistCache[id] = it }
     }
 
-    override suspend fun add(id: String, uri: String, position: Int?): String {
-        val snapshot = api("playlists/$id/items", "POST",
+    // Another client may edit the playlist between our read and a write, so the next read reloads
+    // it. The entry is dropped even when the request fails, since it may still have been applied.
+    override suspend fun add(id: String, uri: String, position: Int?): String = try {
+        api("playlists/$id/items", "POST",
             JSONObject().put("uris", JSONArray(listOf(uri))).apply { position?.let { put("position", it) } }).getString("snapshot_id")
-        playlistCache.computeIfPresent(id) { _, cached ->
-            SpotifyPlaylistContents(snapshot, cached.uris.toMutableList().apply { add((position ?: size).coerceIn(0, size), uri) })
-        }
-        return snapshot
-    }
+    } finally { playlistCache.remove(id) }
 
-    override suspend fun remove(id: String, uri: String, snapshot: String): String {
-        val result = api("playlists/$id/items", "DELETE",
+    override suspend fun remove(id: String, uri: String, snapshot: String): String = try {
+        api("playlists/$id/items", "DELETE",
             JSONObject().put("items", JSONArray().put(JSONObject().put("uri", uri))).put("snapshot_id", snapshot)).getString("snapshot_id")
-        playlistCache.computeIfPresent(id) { _, cached -> SpotifyPlaylistContents(result, cached.uris.filterNot { item -> item == uri }) }
-        return result
-    }
+    } finally { playlistCache.remove(id) }
 
     override suspend fun byIsrc(code: String) = search("isrc:$code")
 

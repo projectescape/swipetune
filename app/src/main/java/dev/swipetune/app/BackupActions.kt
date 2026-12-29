@@ -37,7 +37,9 @@ internal class BackupActions(
     fun importBackup(uri: Uri) {
         scope.launch {
             state.update { it.copy(statusMessage = "Checking backup…", errorMessage = null) }
-            runCatching { withContext(Dispatchers.IO) { backupManager.restore(uri) } }
+            // The library state and its play history are replaced in one transaction, so the
+            // play-history marker always describes the state that is stored with it.
+            runCatching { writer.replaceStored { save -> backupManager.restore(uri, save) } }
                 .onSuccess { restored ->
                     writer.saveAndShow(restored)
                     state.update {
@@ -46,11 +48,8 @@ internal class BackupActions(
                             statusMessage = "Backup restored",
                         )
                     }
-                    // Match the restored songs to this device's files right away, once they're stored.
-                    scope.launch {
-                        writer.flushSaves()
-                        scanner.scanDeviceLibrary(announce = false)
-                    }
+                    // Match the restored songs to this device's files right away.
+                    scanner.scanDeviceLibrary(announce = false)
                 }
                 .onFailure { error -> state.update { it.copy(statusMessage = null, errorMessage = error.message ?: "Could not restore backup") } }
         }

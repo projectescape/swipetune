@@ -64,11 +64,15 @@ class SessionStore(
             favorites = dao.favoriteUris().toCollection(LinkedHashSet()),
             playlists = dao.playlists().map { UserPlaylist(it.id, it.name, items[it.id].orEmpty(), it.coverUri) },
             mediaStoreVersion = session?.mediaStoreVersion,
+            // Exactly the list last saved, never other missing rows: those may describe a file that
+            // once had the URI, and would wrongly vouch for a rejection that arrives there later.
+            missingSongs = dao.keptMissingTracks().map(TrackEntity::toSongRef).sortedBy(SongRef::uri),
         ).with(appearanceStore.load())
     }
 
     private suspend fun apply(changes: StateChanges, now: Long) {
         val dao = dao
+        changes.missingSongsRemoved.chunked(SQL_BATCH).forEach { dao.releaseMissingSongs(it) }
         var songs = changes.songs
         changes.library?.let { library ->
             // Compare against the table rather than the previous snapshot, so rows left by an
@@ -86,6 +90,15 @@ class SessionStore(
             )
             // Known only from saved state (a restore, or the legacy import): keep it until a scan replaces it.
             if (updated == 0) dao.insertTrack(song.toEntity(SAVED_SOURCE, now))
+        }
+        // After the library, which may have just marked these rows missing.
+        changes.missingSongs.forEach { song ->
+            val updated = dao.keepMissingSong(
+                song.uri, song.fileName, song.title, song.title.lowercase(), song.artist, song.album,
+                song.albumGroupKey, song.albumArtist, song.folderName, song.genre, song.durationMs,
+                song.trackNumber, song.discNumber, song.edit?.json()?.toString(),
+            )
+            if (updated == 0) dao.insertTrack(song.toEntity(SAVED_SOURCE, now).copy(missing = true, keptMissing = true))
         }
 
         changes.decisions.removed.chunked(SQL_BATCH).forEach { dao.deleteReviewDecisions(it) }
@@ -213,24 +226,8 @@ internal class AppearanceStore(context: Context) {
 /** The state.json shape used by 0.7 and earlier, still the format inside backups. */
 internal fun encodePersistedState(state: PersistedState): String = JSONObject().apply {
     put("folderUri", state.folderUri ?: "")
-    put("songs", JSONArray().apply {
-        state.songs.forEach { song ->
-            put(JSONObject().apply {
-                put("uri", song.uri)
-                put("fileName", song.fileName)
-                put("title", song.title)
-                put("artist", song.artist)
-                put("album", song.album)
-                put("albumArtist", song.albumArtist)
-                put("folderName", song.folderName)
-                put("genre", song.genre)
-                put("durationMs", song.durationMs)
-                put("discNumber", song.discNumber)
-                put("trackNumber", song.trackNumber)
-                song.edit?.let { put("edit", it.json()) }
-            })
-        }
-    })
+    put("songs", state.songs.toJson())
+    put("missingSongs", state.missingSongs.toJson())
     put("decisions", JSONObject().apply {
         state.decisions.forEach { (uri, decision) -> put(uri, decision.name) }
     })
@@ -265,9 +262,7 @@ internal fun encodePersistedState(state: PersistedState): String = JSONObject().
 
 internal fun parsePersistedState(text: String, strict: Boolean = false): PersistedState {
     val root = JSONObject(text)
-    if (strict) require(root.optJSONArray("songs") != null && root.optJSONObject("decisions") != null) {
-        "This file doesn’t contain SwipeTune library state"
-    }
+    if (strict) validateStrict(root)
     val songs = root.optJSONArray("songs").toSongList()
     val decisionsJson = root.optJSONObject("decisions") ?: JSONObject()
     val decisions = buildMap {
@@ -295,8 +290,87 @@ internal fun parsePersistedState(text: String, strict: Boolean = false): Persist
         albumSort = AlbumSort.entries.firstOrNull { it.name == root.optString("albumSort") } ?: AlbumSort.TRACK,
         compactLibraryRows = root.optBoolean("compactLibraryRows", false),
         mediaStoreVersion = root.optString("mediaStoreVersion").takeIf(String::isNotBlank),
+        missingSongs = root.optJSONArray("missingSongs").toSongList(),
     )
 }
+
+private fun List<SongRef>.toJson() = JSONArray().apply {
+    forEach { song ->
+        put(JSONObject().apply {
+            put("uri", song.uri)
+            put("fileName", song.fileName)
+            put("title", song.title)
+            put("artist", song.artist)
+            put("album", song.album)
+            put("albumArtist", song.albumArtist)
+            put("folderName", song.folderName)
+            put("genre", song.genre)
+            put("durationMs", song.durationMs)
+            put("discNumber", song.discNumber)
+            put("trackNumber", song.trackNumber)
+            song.edit?.let { put("edit", it.json()) }
+        })
+    }
+}
+
+/**
+ * The tolerant parser drops records it can't read, which suits our own file but would let a damaged
+ * or foreign import silently replace the library with nothing. Reject anything it would drop.
+ */
+private fun validateStrict(root: JSONObject) {
+    val songs = root.optJSONArray("songs")
+    val decisions = root.optJSONObject("decisions")
+    require(songs != null && decisions != null) { "This file doesn’t contain SwipeTune library state" }
+    repeat(songs.length()) { index ->
+        val song = songs.opt(index) as? JSONObject
+        require(song != null && song.opt("uri").isNonBlankString() && song.opt("fileName") is String) {
+            "Song ${index + 1} in this file is damaged"
+        }
+    }
+    root.optionalArray("missingSongs")?.let { missing ->
+        repeat(missing.length()) { index ->
+            val song = missing.opt(index) as? JSONObject
+            require(song != null && song.opt("uri").isNonBlankString() && song.opt("fileName") is String) {
+                "A saved song in this file is damaged"
+            }
+        }
+    }
+    decisions.keys().forEach { uri ->
+        require(uri.isNotBlank() && decisions.opt(uri).isDecision()) { "A review decision in this file is damaged" }
+    }
+    root.optionalArray("history")?.let { history ->
+        repeat(history.length()) { index ->
+            val entry = history.opt(index) as? JSONObject
+            require(entry != null && entry.opt("uri").isNonBlankString() && entry.opt("decision").isDecision()) {
+                "A review history entry in this file is damaged"
+            }
+        }
+    }
+    root.optionalArray("swipeOrder")?.requireStrings("The review queue in this file is damaged")
+    root.optionalArray("favorites")?.requireStrings("The favorites in this file are damaged")
+    root.optionalArray("playlists")?.let { playlists ->
+        repeat(playlists.length()) { index ->
+            val playlist = playlists.opt(index) as? JSONObject
+            require(playlist != null && playlist.opt("id").isNonBlankString() && playlist.opt("name").isNonBlankString()) {
+                "Playlist ${index + 1} in this file is damaged"
+            }
+            playlist.optionalArray("songs")?.requireStrings("Playlist ${index + 1} in this file is damaged")
+        }
+    }
+}
+
+/** Absent is fine (older exports); present with the wrong type is not. */
+private fun JSONObject.optionalArray(key: String): JSONArray? {
+    if (isNull(key)) return null
+    return requireNotNull(opt(key) as? JSONArray) { "“$key” in this file is damaged" }
+}
+
+private fun JSONArray.requireStrings(message: String) =
+    repeat(length()) { index -> require(opt(index).isNonBlankString()) { message } }
+
+private fun Any?.isNonBlankString() = (this as? String)?.isNotBlank() == true
+
+private fun Any?.isDecision() = this is String && ReviewDecision.entries.any { it.name == this }
 
 private fun JSONArray?.toSongList(): List<SongRef> = buildList {
     val array = this@toSongList ?: return@buildList
