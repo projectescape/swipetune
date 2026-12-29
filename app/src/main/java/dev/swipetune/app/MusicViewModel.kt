@@ -758,7 +758,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { withContext(Dispatchers.IO) { m3uManager.import(source, _state.value.songs) } }
                 .onSuccess { (name, uris) ->
                     val current = _state.value.toPersisted()
-                    saveAndShow(current.copy(playlists = current.playlists + UserPlaylist(UUID.randomUUID().toString(), name, uris)))
+                    // Same uniqueness rule as createPlaylist, but suffix instead of refusing the import.
+                    val unique = M3uPaths.uniqueName(name.trim(), current.playlists.map(UserPlaylist::name))
+                    saveAndShow(current.copy(playlists = current.playlists + UserPlaylist(UUID.randomUUID().toString(), unique, uris)))
                     _state.update { it.copy(statusMessage = "Imported ${uris.size} songs") }
                 }
                 .onFailure { error -> _state.update { it.copy(errorMessage = error.message ?: "Could not import playlist") } }
