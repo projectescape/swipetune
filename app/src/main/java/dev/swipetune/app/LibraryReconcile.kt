@@ -46,7 +46,9 @@ internal fun idsTrusted(saved: PersistedState, mediaStoreVersion: String?) =
 /**
  * Where saved data belongs in a scan of a MediaStore database the saved IDs may not belong to.
  *
- * Rejections can get a file deleted, so only [verified] places may carry one. Lower-risk data
+ * Rejections can get a file deleted, so only [verified] places may carry one. A [weak] place matched
+ * on the file name with nothing independent to back it up; its rejection is dropped so the song
+ * goes back to review, but lower-risk data may follow it. Lower-risk data
  * (favorites, playlist entries, Kept marks, the review queue, listening history) may also keep a
  * reference we have no details to check, but only while the IDs demonstrably still describe the
  * same files.
@@ -54,16 +56,18 @@ internal fun idsTrusted(saved: PersistedState, mediaStoreVersion: String?) =
 internal class UriRemap(
     /** Saved URI to the scanned URI holding the same file, or to itself for an absent song whose details are kept. */
     val verified: Map<String, String>,
+    /** Saved URI to the scanned URI that only the file name (and default title) ties it to. */
+    private val weak: Map<String, String>,
     /** Saved URIs whose song details are known. These are placed by checking the file, never by ID alone. */
     private val known: Set<String>,
     /** The saved version is unknown and the comparable IDs still describe the same files. */
     private val trustIds: Boolean,
 ) {
-    private val targets = verified.values.toHashSet()
+    private val targets = verified.values.toHashSet() + weak.values
 
     fun rejection(uri: String): String? = verified[uri]
 
-    fun other(uri: String): String? = verified[uri] ?: uri.takeIf { trustIds && it !in known && it !in targets }
+    fun other(uri: String): String? = verified[uri] ?: weak[uri] ?: uri.takeIf { trustIds && it !in known && it !in targets }
 }
 
 /**
@@ -77,6 +81,12 @@ internal class UriRemap(
  *   artist, after dropping candidates whose tags or length conflict. Two or more candidates, or two
  *   saved songs claiming one file: nothing is placed.
  *
+ * A file name such as `01.mp3` is often shared by unrelated files, and an untagged file's title
+ * is its file name. So a place is only [UriRemap.verified] when something independent of the file
+ * name agrees as well: a known artist, a known album, or a length both sides know. Otherwise it is
+ * weak and never carries a rejection. The exception is a song still on its own ID when the saved
+ * version is unknown and the IDs demonstrably still describe the same files.
+ *
  * Absent saved songs keep their place and details only when the saved version is unknown and at
  * least 90% of comparable IDs still hold the same file. When the saved version is known and
  * differs, MediaStore reassigned its IDs and nothing is kept by ID.
@@ -86,6 +96,7 @@ internal fun remapMapping(old: PersistedState, scanned: List<SongRef>): UriRemap
     val byFile = scanned.groupBy { it.fileName.lowercase() }
     val byTags = scanned.filter(::hasTagIdentity).groupBy(::tagKey)
     val saved = (old.songs + old.missingSongs).distinctBy(SongRef::uri)
+    val savedByUri = saved.associateBy(SongRef::uri)
     val present = saved.filter { it.uri in byUri }
     val consistent = present.count { sameFile(it, byUri.getValue(it.uri)) }
     // Older versions dropped data for absent songs, so with no saved version (the upgrade case) there
@@ -104,12 +115,17 @@ internal fun remapMapping(old: PersistedState, scanned: List<SongRef>): UriRemap
     }
     // Two saved songs claiming one file is ambiguous. Drop both rather than guess.
     val claimed = candidates.values.groupingBy { it }.eachCount()
-    val verified = candidates.filterValues { claimed.getValue(it) == 1 }.toMutableMap()
+    val unique = candidates.filterValues { claimed.getValue(it) == 1 }
+    // With no saved version, a library where the IDs still hold vouches for a song left on its own ID.
+    val (strong, weak) = unique.entries.partition { (from, to) ->
+        (trustIds && from == to) || corroborated(savedByUri.getValue(from), byUri.getValue(to))
+    }
+    val verified = strong.associateTo(mutableMapOf()) { it.key to it.value }
     if (trustIds) {
         // Temporarily absent songs keep their data and details; the file is checked when it returns.
-        saved.filter { it.uri !in byUri && it.uri !in verified }.forEach { verified[it.uri] = it.uri }
+        saved.filter { it.uri !in byUri && it.uri !in unique }.forEach { verified[it.uri] = it.uri }
     }
-    return UriRemap(verified, saved.mapTo(hashSetOf(), SongRef::uri), trustIds)
+    return UriRemap(verified, weak.associate { it.key to it.value }, saved.mapTo(hashSetOf(), SongRef::uri), trustIds)
 }
 
 internal fun remapToScan(old: PersistedState, scanned: List<SongRef>, remap: UriRemap = remapMapping(old, scanned)): PersistedState {
@@ -159,7 +175,7 @@ private fun PersistedState.mapUris(rejection: (String) -> String?, other: (Strin
     return copy(
         decisions = buildMap { decisions.forEach { (uri, decision) -> place(uri, decision)?.let { put(it, decision) } } },
         favorites = favorites.mapNotNullTo(linkedSetOf(), other),
-        playlists = playlists.map { playlist -> playlist.copy(songUris = playlist.songUris.mapNotNull(other).distinct()) },
+        playlists = playlists.map { playlist -> playlist.copy(songUris = playlist.songUris.mapNotNull(other)) },
         swipeOrder = swipeOrder.take(swipeCursor).mapNotNull(other) + swipeOrder.drop(swipeCursor).mapNotNull(other),
         swipeCursor = swipeOrder.take(swipeCursor).count { other(it) != null },
         history = history.mapNotNull { entry -> other(entry.uri)?.let { entry.copy(uri = it) } },
@@ -182,6 +198,17 @@ private fun conflicts(a: SongRef, b: SongRef): Boolean {
         !x.title.trim().equals(y.title.trim(), ignoreCase = true) ||
         (knownArtist(x) && knownArtist(y) && !x.artist.trim().equals(y.artist.trim(), ignoreCase = true))
 }
+
+/** Evidence that two songs are one file, independent of the file name and the title (often the file name). */
+private fun corroborated(a: SongRef, b: SongRef): Boolean {
+    val x = a.original()
+    val y = b.original()
+    return (knownArtist(x) && knownArtist(y) && x.artist.trim().equals(y.artist.trim(), ignoreCase = true)) ||
+        (knownAlbum(x) && knownAlbum(y) && x.album.trim().equals(y.album.trim(), ignoreCase = true)) ||
+        (a.durationMs > 0 && b.durationMs > 0 && closeLength(a, b))
+}
+
+private fun knownAlbum(song: SongRef) = song.album.isNotBlank() && !song.album.trim().equals("Unknown album", ignoreCase = true)
 
 private fun knownArtist(song: SongRef) = song.artist.isNotBlank() && !song.artist.trim().equals("Unknown artist", ignoreCase = true)
 

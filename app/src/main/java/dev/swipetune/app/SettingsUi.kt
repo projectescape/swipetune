@@ -127,7 +127,7 @@ private fun ReviewFolderPicker(folders: List<String>, scope: String?, choose: (S
     var open by remember { mutableStateOf(false) }
     OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Icon(Icons.Default.Folder, null)
-        Text(scope ?: "All music", Modifier.weight(1f).padding(horizontal = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(reviewScopeLabel(scope) ?: "All music", Modifier.weight(1f).padding(horizontal = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(Icons.Default.ExpandMore, null)
     }
     if (open) {
@@ -140,8 +140,8 @@ private fun ReviewFolderPicker(folders: List<String>, scope: String?, choose: (S
                         item { DropdownMenuItem(text = { Text("All music") }, onClick = { choose(null); open = false },
                                 trailingIcon = { if (scope == null) Icon(Icons.Default.Check, "Selected") }) }
                         items(matches) { folder ->
-                            DropdownMenuItem(text = { Text(folder) }, onClick = { choose(folder); open = false },
-                                trailingIcon = { if (scope == folder) Icon(Icons.Default.Check, "Selected") })
+                            DropdownMenuItem(text = { Text(folder) }, onClick = { choose(pathScope(folder)); open = false },
+                                trailingIcon = { if (scope == pathScope(folder)) Icon(Icons.Default.Check, "Selected") })
                         }
                     }
                 }

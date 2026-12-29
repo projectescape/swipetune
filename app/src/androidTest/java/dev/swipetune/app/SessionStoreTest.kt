@@ -57,7 +57,10 @@ class SessionStoreTest {
         File(dir, SessionStore.LEGACY_FILE).writeText(json)
 
         val loaded = SessionStore(context, database).load()
-        val expected = parsePersistedState(json)
+        // u1's real folder path comes from the earlier scan; the v1 JSON never stored paths.
+        val expected = parsePersistedState(json).let { state ->
+            state.copy(songs = state.songs.map { if (it.uri == "u1") it.copy(folderPath = "Music/Rock") else it })
+        }
         assertEquals(expected.songs.toSet(), loaded.songs.toSet())
         assertEquals(expected.copy(songs = loaded.songs), loaded)
         assertFalse(File(dir, SessionStore.LEGACY_FILE).exists())
@@ -139,5 +142,42 @@ class SessionStoreTest {
         assertEquals(listOf("u1"), loaded.songs.map(SongRef::uri))
         assertNotNull(store.recoveryNotice)
         assertTrue(dir.listFiles().orEmpty().any { it.name.startsWith("swipetune-state.corrupt-") })
+    }
+
+    @Test fun structurallyDamagedJsonKeepsWhatRoomHas() = runBlocking {
+        // Parseable, but not library state: importing it would diff Room down to nothing.
+        listOf("{}", """{"songs":[{"fileName":"x.mp3"}],"decisions":{}}""", """{"songs":[],"decisions":{},"favorites":"u1"}""")
+            .forEachIndexed { index, damaged ->
+                val database = Room.inMemoryDatabaseBuilder(app, SwipeTuneDatabase::class.java).build()
+                try {
+                    val dao = database.libraryDao()
+                    dao.upsertTracks(listOf(SongRef("u1", "one.mp3").toEntity("media_store", 1)))
+                    dao.putFavorites(listOf(FavoriteEntity("u1", 1)))
+                    dir.listFiles().orEmpty().forEach(File::delete)
+                    File(dir, SessionStore.LEGACY_FILE).writeText(damaged)
+                    val store = SessionStore(context, database)
+                    val loaded = store.load()
+                    assertEquals("case $index", listOf("u1"), loaded.songs.map(SongRef::uri))
+                    assertEquals("case $index", setOf("u1"), loaded.favorites)
+                    assertNotNull("case $index", store.recoveryNotice)
+                    assertTrue("case $index", dir.listFiles().orEmpty().any { it.name.startsWith("swipetune-state.corrupt-") })
+                    assertFalse("case $index", File(dir, SessionStore.MIGRATED_FILE).exists())
+                } finally {
+                    database.close()
+                }
+            }
+    }
+
+    @Test fun validEmptyLegacyLibraryStillMigrates() = runBlocking {
+        val dao = database.libraryDao()
+        dao.upsertTracks(listOf(SongRef("u1", "one.mp3").toEntity("media_store", 1)))
+        dao.putFavorites(listOf(FavoriteEntity("u1", 1)))
+        File(dir, SessionStore.LEGACY_FILE).writeText("""{"songs":[],"decisions":{}}""")
+        val loaded = SessionStore(context, database).load()
+        // The file is the source of truth: an empty library really is empty.
+        assertEquals(emptyList<SongRef>(), loaded.songs)
+        assertEquals(emptySet<String>(), loaded.favorites)
+        assertTrue(File(dir, SessionStore.MIGRATED_FILE).exists())
+        assertFalse(dir.listFiles().orEmpty().any { it.name.startsWith("swipetune-state.corrupt-") })
     }
 }

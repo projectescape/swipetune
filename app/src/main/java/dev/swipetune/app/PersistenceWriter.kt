@@ -24,7 +24,8 @@ internal class PersistenceWriter(
     @Volatile private var persisted = PersistedState()
     @Volatile private var pendingSave: PersistedState? = null
     // The library couldn't be read. Writing a partial view could overwrite the real data.
-    @Volatile private var savesDisabled = false
+    @Volatile var savesDisabled = false
+        private set
 
     /** Called once the saved library has been loaded (or failed to load). */
     fun onLoaded(loaded: PersistedState, loadFailed: Boolean) {
@@ -45,6 +46,14 @@ internal class PersistenceWriter(
      */
     suspend fun flushSaves(): Boolean = withContext(Dispatchers.IO) {
         saveLock.withLock { writePendingLocked() }
+    }
+
+    /**
+     * Writes pending changes, then runs [commit] with what Room now holds, under the save lock: no
+     * newer snapshot (one that removed a song) can be saved in between. Skipped if the save failed.
+     */
+    suspend fun withStored(commit: suspend (PersistedState) -> Unit) = withContext(Dispatchers.IO) {
+        saveLock.withLock { if (writePendingLocked()) commit(persisted) }
     }
 
     /** What Room holds. After a successful [flushSaves], the newest snapshot. */
