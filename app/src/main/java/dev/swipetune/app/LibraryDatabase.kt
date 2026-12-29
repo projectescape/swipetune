@@ -236,7 +236,8 @@ interface LibraryDao {
 
     @Upsert suspend fun putFavorites(items: List<FavoriteEntity>)
     @Upsert suspend fun putReviewDecisions(items: List<ReviewDecisionEntity>)
-    @Query("DELETE FROM review_decisions") suspend fun clearReviewDecisions()
+    @Query("DELETE FROM review_decisions WHERE trackUri IN (:uris)") suspend fun deleteReviewDecisions(uris: List<String>)
+    @Query("SELECT uri FROM tracks WHERE uri IN (:uris)") suspend fun existingTrackUris(uris: List<String>): List<String>
     @Upsert suspend fun putPlaylists(items: List<PlaylistEntity>)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putPlaylistItems(items: List<PlaylistItemEntity>)
     @Insert suspend fun addPlayEvent(event: PlayEventEntity): Long
@@ -295,14 +296,20 @@ class LegacyStateMigrator(private val database: SwipeTuneDatabase) {
             val dao = database.libraryDao()
             val tracks = state.songs.map { it.toEntity(source = "legacy", indexedAt = now) }
             dao.upsertTracks(tracks)
-            if (state.favorites.isNotEmpty()) dao.putFavorites(state.favorites.map { FavoriteEntity(it, now) })
-            if (state.decisions.isNotEmpty()) dao.putReviewDecisions(
-                state.decisions.map { (uri, decision) -> ReviewDecisionEntity(uri, decision.name, now) },
+            // Every child row has a foreign key to tracks. Saved state can reference songs that
+            // are no longer in the library; inserting those would fail this migration on every launch.
+            val known = tracks.mapTo(hashSetOf(), TrackEntity::uri)
+            val favorites = state.favorites.filter(known::contains)
+            if (favorites.isNotEmpty()) dao.putFavorites(favorites.map { FavoriteEntity(it, now) })
+            val decisions = state.decisions.filterKeys(known::contains)
+            if (decisions.isNotEmpty()) dao.putReviewDecisions(
+                decisions.map { (uri, decision) -> ReviewDecisionEntity(uri, decision.name, now) },
             )
             if (state.playlists.isNotEmpty()) {
                 dao.putPlaylists(state.playlists.map { PlaylistEntity(it.id, it.name, now, now, coverUri = it.coverUri) })
                 dao.putPlaylistItems(state.playlists.flatMap { playlist ->
-                    playlist.songUris.mapIndexed { index, uri -> PlaylistItemEntity(playlist.id, uri, index, now) }
+                    playlist.songUris.filter(known::contains).distinct()
+                        .mapIndexed { index, uri -> PlaylistItemEntity(playlist.id, uri, index, now) }
                 })
             }
             dao.putMarker(AppMarkerEntity(MARKER, "1"))

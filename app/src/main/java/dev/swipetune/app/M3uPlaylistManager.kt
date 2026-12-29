@@ -15,7 +15,7 @@ class M3uPlaylistManager(private val context: Context) {
                 }
             }
         }
-        context.contentResolver.openOutputStream(destination, "w")?.bufferedWriter()?.use { it.write(body) }
+        context.contentResolver.openOutputStream(destination, "wt")?.bufferedWriter()?.use { it.write(body) }
             ?: error("Could not write this playlist")
     }
 

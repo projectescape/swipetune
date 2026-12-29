@@ -20,6 +20,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -124,7 +125,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     init {
         restored = viewModelScope.launch {
             val initial = withContext(Dispatchers.IO) {
-                store.load().toUiState().copy(playbackPreferences = playbackPreferencesStore.load())
+                store.load().toUiState().copy(
+                    playbackPreferences = playbackPreferencesStore.load(),
+                    errorMessage = store.recoveryNotice,
+                )
             }
             _state.value = initial
             startSessionObservers(initial.toPersisted())
@@ -159,14 +163,35 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startSessionObservers(initial: PersistedState) {
-        viewModelScope.launch(Dispatchers.IO) { LegacyStateMigrator(database).migrate(initial) }
         viewModelScope.launch(Dispatchers.IO) {
-            var saved = initial.decisions
+            // Migrate first: decisions reference migrated tracks through a foreign key.
+            try {
+                LegacyStateMigrator(database).migrate(initial)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                reportSaveFailure("Couldn’t prepare the music library database", error)
+            }
+            var savedDecisions = initial.decisions
             for (persisted in sessionSaves) {
-                store.save(persisted)
-                if (persisted.decisions != saved) {
-                    storeDecisions(persisted)
-                    saved = persisted.decisions
+                // A failed write must never take the whole app down or stop later saves.
+                try {
+                    store.save(persisted)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    reportSaveFailure("Couldn’t save your changes", error)
+                    continue
+                }
+                if (persisted.decisions != savedDecisions) {
+                    try {
+                        storeDecisions(savedDecisions, persisted.decisions)
+                        savedDecisions = persisted.decisions
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        reportSaveFailure("Couldn’t update review decisions", error)
+                    }
                 }
             }
         }
@@ -927,15 +952,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearMessage() = _state.update { it.copy(statusMessage = null, errorMessage = null) }
 
-    private suspend fun storeDecisions(persisted: PersistedState) {
+    /** Writes only what changed, so each swipe is O(1) and earlier decision times are preserved. */
+    private suspend fun storeDecisions(before: Map<String, ReviewDecision>, after: Map<String, ReviewDecision>) {
+        val delta = decisionChanges(before, after)
+        if (delta.removed.isEmpty() && delta.upserted.isEmpty()) return
+        val dao = database.libraryDao()
         database.withTransaction {
-            database.libraryDao().clearReviewDecisions()
-            if (persisted.decisions.isNotEmpty()) {
-                val now = System.currentTimeMillis()
-                database.libraryDao().putReviewDecisions(
-                    persisted.decisions.map { (uri, decision) -> ReviewDecisionEntity(uri, decision.name, now) },
-                )
+            delta.removed.chunked(SQL_BATCH).forEach { dao.deleteReviewDecisions(it) }
+            val now = System.currentTimeMillis()
+            delta.upserted.keys.chunked(SQL_BATCH).forEach { chunk ->
+                // review_decisions has a foreign key to tracks. Songs are indexed before they can be
+                // reviewed, so this only skips stale entries; the JSON state stays the source of truth.
+                val indexed = dao.existingTrackUris(chunk).toHashSet()
+                val rows = chunk.filter(indexed::contains).map { ReviewDecisionEntity(it, delta.upserted.getValue(it).name, now) }
+                if (rows.isNotEmpty()) dao.putReviewDecisions(rows)
             }
+        }
+    }
+
+    private suspend fun reportSaveFailure(message: String, error: Exception) {
+        android.util.Log.e("SwipeTune", message, error)
+        withContext(Dispatchers.Main) {
+            _state.update { it.copy(errorMessage = "$message. ${error.message ?: "Try again."}") }
         }
     }
 
@@ -965,26 +1003,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?): PersistedState {
         val old = _state.value
-        val validUris = songs.mapTo(hashSetOf(), SongRef::uri)
-        val decisions = old.decisions.filterKeys(validUris::contains)
-        val scopedSongs = songs.filter { old.reviewFolderName == null || it.folderName == old.reviewFolderName }
-        val scopedUris = scopedSongs.mapTo(hashSetOf(), SongRef::uri)
-        val reviewedPrefix = old.swipeOrder.take(old.swipeCursor).filter(validUris::contains)
-        val remaining = old.swipeOrder.drop(old.swipeCursor)
-            .filter { it in validUris && it !in decisions && it in scopedUris }
-        val additions = ReviewQueue.create(scopedSongs, decisions).filterNot(remaining.toHashSet()::contains)
-        return old.toPersisted().copy(
-            folderUri = folderUri,
-            songs = songs,
-            decisions = decisions,
-            swipeOrder = reviewedPrefix + remaining + additions,
-            swipeCursor = reviewedPrefix.size.coerceAtMost(reviewedPrefix.size + remaining.size + additions.size),
-            history = old.history.filter { it.uri in validUris },
-            favorites = old.favorites.intersect(validUris),
-            playlists = old.playlists.map { playlist ->
-                playlist.copy(songUris = playlist.songUris.filter(validUris::contains))
-            },
-        )
+        if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
+        return reconcileLibrary(old.toPersisted(), songs, folderUri)
     }
 
     private fun playQueue(songs: List<SongRef>, start: SongRef, autoplay: Boolean) {
@@ -1155,7 +1175,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 isPlaying = controller.isPlaying,
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = controller.repeatMode.toAppRepeatMode(),
-                errorMessage = null,
+                // Clear connection errors, but keep a startup recovery notice visible.
+                errorMessage = it.errorMessage?.takeIf { message -> message == store.recoveryNotice },
             )
         }
         updatePlaybackPosition()
@@ -1197,6 +1218,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
+private const val SQL_BATCH = 900
 private const val QUEUE_START_WINDOW = 32
 private const val QUEUE_CHUNK_SIZE = 128
 private const val FOREGROUND_REFRESH_COOLDOWN_MS = 60_000L

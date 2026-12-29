@@ -26,7 +26,7 @@ class AppBackupManager(
             .put("appVersion", BuildConfig.VERSION_NAME)
             .put("playback", preferences.toJson())
             .put("events", JSONArray().apply { events.forEach { put(it.toJson()) } })
-        context.contentResolver.openOutputStream(destination, "w")?.use { output ->
+        context.contentResolver.openOutputStream(destination, "wt")?.use { output ->
             ZipOutputStream(BufferedOutputStream(output)).use { zip ->
                 zip.putNextEntry(ZipEntry("manifest.json"))
                 zip.write(manifest.toString().toByteArray())
