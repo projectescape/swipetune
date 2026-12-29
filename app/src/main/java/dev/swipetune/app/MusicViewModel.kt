@@ -127,7 +127,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val initial = withContext(Dispatchers.IO) {
                 store.load().toUiState().copy(
                     playbackPreferences = playbackPreferencesStore.load(),
-                    errorMessage = store.recoveryNotice,
+                    recoveryNotice = store.recoveryNotice,
                 )
             }
             _state.value = initial
@@ -962,6 +962,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearMessage() = _state.update { it.copy(statusMessage = null, errorMessage = null) }
 
+    fun dismissRecoveryNotice() = _state.update { it.copy(recoveryNotice = null) }
+
     /** Writes only what changed, so each swipe is O(1) and earlier decision times are preserved. */
     private suspend fun storeDecisions(before: Map<String, ReviewDecision>, after: Map<String, ReviewDecision>) {
         val delta = decisionChanges(before, after)
@@ -1000,6 +1002,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             isDeleting = playback.isDeleting,
             statusMessage = playback.statusMessage,
             errorMessage = playback.errorMessage,
+            recoveryNotice = playback.recoveryNotice,
             playbackQueue = playback.playbackQueue,
             shuffleEnabled = playback.shuffleEnabled,
             repeatMode = playback.repeatMode,
@@ -1205,8 +1208,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 isPlaying = controller.isPlaying,
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = controller.repeatMode.toAppRepeatMode(),
-                // Clear connection errors, but keep a startup recovery notice visible.
-                errorMessage = it.errorMessage?.takeIf { message -> message == store.recoveryNotice },
+                errorMessage = null,
             )
         }
         updatePlaybackPosition()

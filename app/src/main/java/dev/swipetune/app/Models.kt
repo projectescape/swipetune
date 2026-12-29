@@ -80,6 +80,8 @@ data class AppUiState(
     val isDeleting: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    /** Kept apart from transient messages so scans can't clear it before the user has read it. */
+    val recoveryNotice: String? = null,
     val nowPlayingUri: String? = null,
     val metadata: TrackMetadata? = null,
     val isPlaying: Boolean = false,
