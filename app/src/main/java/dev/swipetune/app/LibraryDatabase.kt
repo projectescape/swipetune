@@ -142,6 +142,12 @@ data class PlayEventEntity(
     val source: String,
 )
 
+/**
+ * MediaStore database the `play_events` track URIs belong to, once they have been matched to it.
+ * Absent: they belong to the same database as the saved library state.
+ */
+internal const val PLAY_EVENTS_MEDIA_STORE_MARKER = "play_events_media_store_version"
+
 @Entity(tableName = "app_markers")
 data class AppMarkerEntity(@PrimaryKey val key: String, val value: String)
 
@@ -261,6 +267,8 @@ interface LibraryDao {
     @Query("SELECT * FROM app_markers WHERE `key` = :key LIMIT 1")
     suspend fun marker(key: String): AppMarkerEntity?
     @Upsert suspend fun putMarker(marker: AppMarkerEntity)
+    @Query("DELETE FROM app_markers WHERE `key` = :key")
+    suspend fun deleteMarker(key: String)
     @Query("SELECT `key` FROM app_markers WHERE `key` LIKE 'keep-pair/%'")
     suspend fun keptPairs(): List<String>
     @Query("DELETE FROM app_markers WHERE `key` LIKE 'keep-pair/%'")
