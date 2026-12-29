@@ -39,16 +39,23 @@ class SpotifySorterTest {
         val active = old.switchTo(session(remove = true).copy(sourceId = SPOTIFY_MATCHED))
         assertEquals(old.deck, active.paused.single().deck)
         val sorter = SpotifySorter(api) {}
-        sorter.decide(active, setOf("rock", "hindi"), false)
+        val sorted = sorter.decide(active, setOf("rock", "hindi"), false)
         assertEquals(2, api.posts)
         assertEquals(listOf(track.uri), api.entries["rock"])
         assertEquals(listOf(track.uri), api.entries["hindi"])
-        assertTrue(active.last!!.mutations.all { it.add })
+        assertTrue(sorted.last!!.mutations.all { it.add })
     }
 
     private val track = SpotifyTrack("spotify:track:one", "One", "Artist")
     private fun session(remove: Boolean = false) = SpotifySession("account", "source", "Filter later",
         listOf(SpotifyPlaylist("rock", "Rock"), SpotifyPlaylist("hindi", "Hindi Rock")), listOf(track), remove)
+
+    /** Records every journal entry, as the app persists it, so tests can resume from the last one after a failure. */
+    private class Journal {
+        val saved = mutableListOf<SpotifySession>()
+        val latest get() = saved.last()
+        fun save(session: SpotifySession) { saved += session }
+    }
 
     @Test fun refreshPreservesReviewedPrefixAndNextCardWhileUpdatingRemainingSongs() {
         val next = track.copy(uri = "spotify:track:two")
@@ -66,19 +73,18 @@ class SpotifySorterTest {
         val api = Fake()
         val sorter = SpotifySorter(api) {}
         val targets = linkedSetOf("rock", "hindi")
-        val s = session(remove = true)
-        sorter.decide(s, targets, defer = true)
+        val s = sorter.decide(session(remove = true), targets, defer = true)
         assertEquals(0, api.posts)
         val reopened = SpotifySessionJson.decode(SpotifySessionJson.encode(s))
         assertEquals(targets.toList(), reopened.later.single().candidates)
-        sorter.decide(reopened, targets, defer = false, laterUri = track.uri)
+        val promoted = sorter.decide(reopened, targets, defer = false, laterUri = track.uri)
         assertEquals(2, api.posts)
         assertEquals(listOf(track.uri), api.entries["source"])
-        assertTrue(reopened.later.isEmpty())
-        val again = SpotifySessionJson.decode(SpotifySessionJson.encode(reopened))
-        sorter.undo(again)
-        assertEquals(s.later, again.later)
-        assertEquals(1, again.cursor)
+        assertTrue(promoted.later.isEmpty())
+        val again = SpotifySessionJson.decode(SpotifySessionJson.encode(promoted))
+        val undone = sorter.undo(again)
+        assertEquals(s.later, undone.later)
+        assertEquals(1, undone.cursor)
         assertTrue(api.entries.getValue("rock").isEmpty())
         assertTrue(api.entries.getValue("hindi").isEmpty())
     }
@@ -86,15 +92,15 @@ class SpotifySorterTest {
     @Test fun changingPicksAndDismissingOnlyAffectLocalDraft() = runTest {
         val api = Fake()
         val sorter = SpotifySorter(api) {}
-        val s = session(remove = true)
-        sorter.decide(s, setOf("rock"), true)
-        sorter.decide(s, setOf("hindi"), true, track.uri)
+        var s = session(remove = true)
+        s = sorter.decide(s, setOf("rock"), true)
+        s = sorter.decide(s, setOf("hindi"), true, track.uri)
         assertEquals(listOf("hindi"), s.later.single().candidates)
-        sorter.undo(s)
+        s = sorter.undo(s)
         assertEquals(listOf("rock"), s.later.single().candidates)
-        sorter.decide(s, emptySet(), false, track.uri, skip = true)
+        s = sorter.decide(s, emptySet(), false, track.uri, skip = true)
         assertTrue(s.later.isEmpty())
-        sorter.undo(s)
+        s = sorter.undo(s)
         assertEquals(track, s.later.single().track)
         assertEquals(0, api.posts)
         assertEquals(listOf(track.uri), api.entries["source"])
@@ -102,39 +108,36 @@ class SpotifySorterTest {
 
     @Test fun switchingCollectionsPreservesPositionAndLaterAcrossRestarts() = runTest {
         val sorter = SpotifySorter(Fake()) {}
-        val s = session().copy(tracks = listOf(track, track.copy(uri = "spotify:track:two")))
-        sorter.decide(s, setOf("rock"), true)
+        val s = sorter.decide(session().copy(tracks = listOf(track, track.copy(uri = "spotify:track:two"))), setOf("rock"), true)
         val next = s.switchTo(session().copy(sourceId = SPOTIFY_LIKED))
         val saved = SpotifySessionJson.encode(next, includeTracks = false)
         val reloaded = SpotifySessionJson.decode(saved) { id -> check(id == next.deck); next.tracks }
         assertEquals(s.bookmark(), reloaded.paused.single())
         assertEquals(s.later, reloaded.later)
-        sorter.decide(reloaded, emptySet(), false, skip = true)
-        assertEquals(s.later, reloaded.later)
-        assertTrue(runCatching { reloaded.switchTo(session().copy(accountId = "different")) }.isFailure)
+        val skipped = sorter.decide(reloaded, emptySet(), false, skip = true)
+        assertEquals(s.later, skipped.later)
+        assertTrue(runCatching { skipped.switchTo(session().copy(accountId = "different")) }.isFailure)
     }
 
     @Test fun removedDestinationOnRetryPreventsLossOfOriginal() = runTest {
-        val api = Fake()
-        val sorter = SpotifySorter(api) {}
-        val s = session(remove = true)
+        val api = Fake(); val journal = Journal()
+        val sorter = SpotifySorter(api, journal::save)
         api.failOn = "hindi"
-        assertTrue(runCatching { sorter.decide(s, linkedSetOf("rock", "hindi"), false) }.isFailure)
+        assertTrue(runCatching { sorter.decide(session(remove = true), linkedSetOf("rock", "hindi"), false) }.isFailure)
         api.entries.getValue("rock").clear()
         api.failOn = null
-        assertTrue(runCatching { sorter.resume(s) }.isFailure)
+        val interrupted = journal.latest
+        assertTrue(runCatching { sorter.resume(interrupted) }.isFailure)
         assertEquals(listOf(track.uri), api.entries["source"])
-        sorter.keepSource(s)
-        assertNull(s.pending)
+        assertNull(sorter.keepSource(journal.latest).pending)
     }
 
     @Test fun stoppingAfterPartialAddAllowsNewSelectionWithoutRepeatingWrites() = runTest {
-        val api = Fake()
-        val sorter = SpotifySorter(api) {}
-        val s = session(remove = true)
+        val api = Fake(); val journal = Journal()
+        val sorter = SpotifySorter(api, journal::save)
         api.failOn = "hindi"
-        assertTrue(runCatching { sorter.decide(s, linkedSetOf("rock", "hindi"), false) }.isFailure)
-        sorter.stopAdding(s)
+        assertTrue(runCatching { sorter.decide(session(remove = true), linkedSetOf("rock", "hindi"), false) }.isFailure)
+        val s = sorter.stopAdding(journal.latest)
         assertEquals(track, s.current)
         assertNull(s.pending)
         assertEquals(listOf(track.uri), api.entries["source"])
@@ -166,8 +169,8 @@ class SpotifySorterTest {
     }
 
     @Test fun addsToMultiplePlaylistsPreservingSource() = runTest {
-        val api = Fake(); val s = session()
-        SpotifySorter(api) {}.decide(s, setOf("rock", "hindi"), false)
+        val api = Fake()
+        val s = SpotifySorter(api) {}.decide(session(), setOf("rock", "hindi"), false)
         assertEquals(listOf(track.uri), api.entries["rock"])
         assertEquals(listOf(track.uri), api.entries["hindi"])
         assertEquals(listOf(track.uri), api.entries["source"])
@@ -175,11 +178,10 @@ class SpotifySorterTest {
     }
 
     @Test fun undoPreservesPreexistingDestinationMembership() = runTest {
-        val api = Fake(); val s = session()
+        val api = Fake()
         api.entries.getValue("rock").add(track.uri)
         val sorter = SpotifySorter(api) {}
-        sorter.decide(s, setOf("rock", "hindi"), false)
-        sorter.undo(s)
+        val s = sorter.undo(sorter.decide(session(), setOf("rock", "hindi"), false))
         assertEquals(listOf(track.uri), api.entries["rock"])
         assertTrue(api.entries.getValue("hindi").isEmpty())
         assertEquals(0, s.cursor)
@@ -195,10 +197,11 @@ class SpotifySorterTest {
         assertEquals(0, reopened.cursor)
         assertNotNull(reopened.pending)
         api.failOn = null
-        SpotifySorter(api) {}.resume(reopened)
+        val resumed = SpotifySorter(api) {}.resume(reopened)
         assertEquals(2, api.posts)
         assertTrue(api.entries.getValue("source").isEmpty())
-        assertEquals(1, reopened.cursor)
+        assertEquals(1, resumed.cursor)
+        assertEquals(0, reopened.cursor)
     }
 
     @Test fun timeoutAfterCommitChecksMembershipAndPreservesAmbiguousWriteOnUndo() = runTest {
@@ -208,25 +211,25 @@ class SpotifySorterTest {
         assertTrue(runCatching { sorter.decide(s, setOf("rock"), false) }.isFailure)
         val reopened = SpotifySessionJson.decode(disk)
         val next = SpotifySorter(api) {}
-        next.resume(reopened)
+        val resumed = next.resume(reopened)
         assertEquals(1, api.posts)
-        assertNotNull(reopened.note)
-        next.undo(reopened)
+        assertNotNull(resumed.note)
+        next.undo(resumed)
         assertEquals(listOf(track.uri), api.entries["rock"])
     }
 
     @Test fun undoRefusesToRemoveSongsAfterExternalPlaylistChange() = runTest {
-        val api = Fake(); val s = session(); val sorter = SpotifySorter(api) {}
-        sorter.decide(s, setOf("rock"), false)
+        val api = Fake(); val sorter = SpotifySorter(api) {}
+        val s = sorter.decide(session(), setOf("rock"), false)
         api.revisions["rock"] = 50
         assertTrue(runCatching { sorter.undo(s) }.isFailure)
         assertEquals(listOf(track.uri), api.entries["rock"])
     }
 
     @Test fun sourceRemovalOccursAfterAddsAndUndoRestoresOriginalPosition() = runTest {
-        val api = Fake(); val s = session(remove = true); val sorter = SpotifySorter(api) {}
+        val api = Fake(); val sorter = SpotifySorter(api) {}
         api.entries.getValue("source").add(0, "spotify:track:before")
-        sorter.decide(s, setOf("rock"), false)
+        val s = sorter.decide(session(remove = true), setOf("rock"), false)
         assertEquals(listOf("spotify:track:before"), api.entries["source"])
         sorter.undo(s)
         assertEquals(listOf("spotify:track:before", track.uri), api.entries["source"])
@@ -234,11 +237,10 @@ class SpotifySorterTest {
     }
 
     @Test fun deferAndUndoMakeNoRemoteWrites() = runTest {
-        val api = Fake(); val s = session(); val sorter = SpotifySorter(api) {}
-        sorter.decide(s, emptySet(), true)
-        assertEquals(1, s.cursor)
-        sorter.undo(s)
-        assertEquals(0, s.cursor)
+        val api = Fake(); val sorter = SpotifySorter(api) {}
+        val deferred = sorter.decide(session(), emptySet(), true)
+        assertEquals(1, deferred.cursor)
+        assertEquals(0, sorter.undo(deferred).cursor)
         assertEquals(0, api.posts)
     }
 
@@ -257,10 +259,10 @@ class SpotifySorterTest {
     }
 
     @Test fun sourceRemovalFailureCanBeResolvedByKeepingSource() = runTest {
-        val api = Fake(); val s = session(remove = true); val sorter = SpotifySorter(api) {}
+        val api = Fake(); val journal = Journal(); val sorter = SpotifySorter(api, journal::save)
         api.entries.getValue("source").add(track.uri)
-        assertTrue(runCatching { sorter.decide(s, setOf("rock"), false) }.isFailure)
-        sorter.keepSource(s)
+        assertTrue(runCatching { sorter.decide(session(remove = true), setOf("rock"), false) }.isFailure)
+        val s = sorter.keepSource(journal.latest)
         assertEquals(1, s.cursor)
         assertNull(s.pending)
         assertEquals(2, api.entries.getValue("source").size)
@@ -270,14 +272,80 @@ class SpotifySorterTest {
     }
 
     @Test fun interruptedUndoCanBeStoppedWithoutFurtherRemoteEdits() = runTest {
-        val api = Fake(); val s = session(); val sorter = SpotifySorter(api) {}
-        sorter.decide(s, setOf("rock"), false)
+        val api = Fake(); val journal = Journal(); val sorter = SpotifySorter(api, journal::save)
+        val sorted = sorter.decide(session(), setOf("rock"), false)
         api.revisions["rock"] = 50
-        assertTrue(runCatching { sorter.undo(s) }.isFailure)
-        sorter.keepCurrentStateAfterUndoConflict(s)
+        assertTrue(runCatching { sorter.undo(sorted) }.isFailure)
+        val s = sorter.keepCurrentStateAfterUndoConflict(journal.latest)
         assertNull(s.pending)
         assertNull(s.last)
         assertEquals(1, s.cursor)
         assertEquals(listOf(track.uri), api.entries["rock"])
+    }
+
+    @Test fun everyJournalEntryIsADistinctSnapshotThatIsNeverChangedLater() = runTest {
+        val api = Fake()
+        // Encode at save time: a later in-place change would make the re-encoded snapshot differ.
+        val saved = mutableListOf<Triple<SpotifySession, String, Int>>()
+        val sorter = SpotifySorter(api) { saved += Triple(it, SpotifySessionJson.encode(it), api.posts) }
+        val original = session(remove = true)
+        val done = sorter.decide(original, setOf("rock"), false)
+
+        assertNull(original.pending); assertNull(original.last); assertEquals(0, original.cursor)
+        assertSame(done, saved.last().first)
+        assertEquals(saved.size, saved.map { it.first }.distinct().size)
+        saved.forEach { (s, json, _) -> assertEquals(json, SpotifySessionJson.encode(s)) }
+
+        // Intent, then rock started, rock done, source started, source done, decision finished.
+        assertEquals(6, saved.size)
+        val (beforeWrite, json, postsAtSave) = saved[1]
+        val rock = beforeWrite.pending!!.decision.mutations.first()
+        assertTrue(rock.started); assertFalse(rock.complete); assertFalse(rock.changed)
+        assertEquals("0", rock.before)
+        assertEquals(0, postsAtSave)
+        assertEquals(beforeWrite, SpotifySessionJson.decode(json))
+        val afterWrite = saved[2].first.pending!!.decision.mutations.first()
+        assertTrue(afterWrite.complete && afterWrite.changed)
+        assertEquals(1, saved[2].third)
+        assertNull(done.pending)
+        assertEquals(1, done.cursor)
+        assertTrue(done.last!!.mutations.all { it.complete })
+    }
+
+    @Test fun failedWriteLeavesTheStartedEntryAsTheLatestJournalEntry() = runTest {
+        val api = Fake(); val journal = Journal(); val sorter = SpotifySorter(api, journal::save)
+        val original = session()
+        api.failOn = "rock"
+        assertTrue(runCatching { sorter.decide(original, setOf("rock"), false) }.isFailure)
+        assertNull(original.pending)
+        val op = journal.latest.pending!!.decision.mutations.single()
+        assertTrue(op.started); assertFalse(op.complete)
+        // The pre-write entry was saved before the started one and still shows the untouched intent.
+        val intent = journal.saved[journal.saved.size - 2].pending!!.decision.mutations.single()
+        assertFalse(intent.started)
+        api.failOn = null
+        val resumed = sorter.resume(journal.latest)
+        assertEquals(1, api.posts)
+        assertEquals(1, resumed.cursor)
+        assertTrue(op.started && !op.complete)
+    }
+
+    @Test fun sessionSavedByEarlierBuildsResumesTheInterruptedWrite() = runTest {
+        val api = Fake()
+        // Exact shape written before sessions became immutable: rock's POST was sent but its response was lost.
+        val saved = """{"accountId":"account","sourceId":"source","sourceName":"Filter later","removeFromSource":false,
+            "cursor":0,"destinations":[{"id":"rock","name":"Rock","owned":true}],"deck":"d",
+            "tracks":[{"uri":"spotify:track:one","title":"One","artist":"Artist","album":"","artwork":"","duration":0}],
+            "later":[],"paused":[],"pending":{"undo":false,"decision":{"uri":"spotify:track:one","destinations":["rock"],
+            "deferred":false,"fromLater":false,"skipped":false,"previousIndex":-1,"mutations":[{"id":"rock","add":true,
+            "started":true,"before":"0","after":"","complete":false,"changed":false,"originalPosition":-1}]}}}"""
+        api.entries.getValue("rock").add(track.uri); api.revisions["rock"] = 1
+        val reopened = SpotifySessionJson.decode(saved)
+        assertTrue(reopened.pending!!.decision.mutations.single().started)
+        val resumed = SpotifySorter(api) {}.resume(reopened)
+        assertEquals(0, api.posts)
+        assertEquals(1, resumed.cursor)
+        assertFalse(resumed.last!!.mutations.single().changed)
+        assertNotNull(resumed.note)
     }
 }

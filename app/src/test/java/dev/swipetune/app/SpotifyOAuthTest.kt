@@ -18,8 +18,9 @@ class SpotifyOAuthTest {
 
     @Test fun callbackRequiresExactRouteMatchingStateAndFreshLogin() {
         assertTrue(SpotifyOAuth.validCallback("$SPOTIFY_REDIRECT?code=sample&state=nonce", "nonce", "nonce", 100, 101))
-        listOf("https://spotify/callback", "dev.swipetune.app://spotify/other", "dev.swipetune.app://spotify:123/callback",
-            "dev.swipetune.app://spotify/callback#fragment", "dev.swipetune.app://attacker@spotify/callback").forEach {
+        val scheme = BuildConfig.APPLICATION_ID
+        listOf("https://spotify/callback", "$scheme://spotify/other", "$scheme://spotify:123/callback",
+            "$scheme://spotify/callback#fragment", "$scheme://attacker@spotify/callback").forEach {
             assertFalse(SpotifyOAuth.validCallback(it, "nonce", "nonce", 100, 101))
         }
         assertFalse(SpotifyOAuth.validCallback(SPOTIFY_REDIRECT, "nonce", "different", 100, 101))
@@ -27,5 +28,18 @@ class SpotifyOAuthTest {
         assertFalse(SpotifyOAuth.validCallback(SPOTIFY_REDIRECT, "nonce", null, 100, 101))
         assertFalse(SpotifyOAuth.validCallback(SPOTIFY_REDIRECT, "nonce", "nonce", 100, 700_101))
         assertFalse(SpotifyOAuth.validCallback(SPOTIFY_REDIRECT, "nonce", "nonce", 100, 99))
+    }
+
+    @Test fun redirectFollowsTheInstalledApplicationId() {
+        assertEquals("${BuildConfig.APPLICATION_ID}://spotify/callback", SPOTIFY_REDIRECT)
+    }
+
+    @Test fun debugAndReleaseCallbacksAreNotInterchangeable() {
+        val release = "dev.swipetune.app://spotify/callback"
+        val debug = "dev.swipetune.app.debug://spotify/callback"
+        assertTrue(SpotifyOAuth.validCallback("$release?code=c&state=n", "n", "n", 100, 101, redirect = release))
+        assertTrue(SpotifyOAuth.validCallback("$debug?code=c&state=n", "n", "n", 100, 101, redirect = debug))
+        assertFalse(SpotifyOAuth.validCallback("$release?code=c&state=n", "n", "n", 100, 101, redirect = debug))
+        assertFalse(SpotifyOAuth.validCallback("$debug?code=c&state=n", "n", "n", 100, 101, redirect = release))
     }
 }

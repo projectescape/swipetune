@@ -26,6 +26,14 @@ fun Provider<String>.acoustIdLiteral(): String {
     return "\"$key\""
 }
 
+// Each installable build type gets its own OAuth scheme, matching its applicationId. A shared
+// scheme makes Android show a chooser, and the login can land in an app without the verifier.
+// Every redirect URI must also be registered for the Client ID in the Spotify dashboard.
+fun com.android.build.api.dsl.VariantDimension.spotifyCallback(scheme: String) {
+    manifestPlaceholders["spotifyScheme"] = scheme
+    buildConfigField("String", "SPOTIFY_REDIRECT", "\"$scheme://spotify/callback\"")
+}
+
 android {
     namespace = "dev.swipetune.app"
     compileSdk = 37
@@ -72,18 +80,21 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
+            spotifyCallback("dev.swipetune.app.debug")
             buildConfigField("String", "ACOUSTID_CLIENT", previewAcoustIdClient.acoustIdLiteral())
         }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            spotifyCallback("dev.swipetune.app")
             buildConfigField("String", "ACOUSTID_CLIENT", acoustIdClient.acoustIdLiteral())
             signingConfig = signingConfigs.findByName("release")
         }
         create("benchmark") {
             initWith(getByName("release"))
             applicationIdSuffix = ".benchmark"
+            spotifyCallback("dev.swipetune.app.benchmark")
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release")
         }

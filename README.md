@@ -99,7 +99,11 @@ Premium for API playback control. The preview is limited to accounts invited to
 the Spotify developer app.
 
 For your own developer app, register `dev.swipetune.app://spotify/callback` and
-set `-PspotifyClientId=YOUR_CLIENT_ID` at build time. The Client ID is public;
+set `-PspotifyClientId=YOUR_CLIENT_ID` at build time. Each build type uses its
+own callback so side-by-side installs never receive each other's login: also
+register `dev.swipetune.app.debug://spotify/callback` for debug builds (and
+`dev.swipetune.app.benchmark://spotify/callback` if you sign in from benchmark
+builds). The Client ID is public;
 no client secret is packaged. Tokens are encrypted on the device and excluded
 from backups. See [the implementation plan](docs/internal/spotify-plan.md).
 

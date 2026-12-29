@@ -37,12 +37,12 @@ internal data class SpotifyMutation(
     val add: Boolean,
     val position: Int? = null,
     val expected: String? = null,
-    var started: Boolean = false,
-    var before: String = "",
-    var after: String = "",
-    var complete: Boolean = false,
-    var changed: Boolean = false,
-    var originalPosition: Int = -1,
+    val started: Boolean = false,
+    val before: String = "",
+    val after: String = "",
+    val complete: Boolean = false,
+    val changed: Boolean = false,
+    val originalPosition: Int = -1,
 )
 internal data class SpotifyDraft(val track: SpotifyTrack, val candidates: List<String>, val sourceName: String)
 internal data class SpotifyDecision(
@@ -62,11 +62,11 @@ internal data class SpotifySession(
     val destinations: List<SpotifyPlaylist>,
     val tracks: List<SpotifyTrack>,
     val removeFromSource: Boolean = false,
-    var cursor: Int = 0,
-    var last: SpotifyDecision? = null,
-    var pending: SpotifyPending? = null,
-    var note: String? = null,
-    var later: List<SpotifyDraft> = emptyList(),
+    val cursor: Int = 0,
+    val last: SpotifyDecision? = null,
+    val pending: SpotifyPending? = null,
+    val note: String? = null,
+    val later: List<SpotifyDraft> = emptyList(),
     val deck: String = java.util.UUID.randomUUID().toString(),
     val paused: List<SpotifyBookmark> = emptyList(),
 ) {
@@ -104,14 +104,21 @@ internal data class SpotifySession(
     }
 }
 
+/**
+ * Each step of a decision produces a new immutable session. Every one passed to [save] is a
+ * journal entry that is never changed afterwards, and every function returns the latest one.
+ * If a step throws, the last saved session is the durable state to resume from.
+ */
 internal class SpotifySorter(private val gateway: SpotifyGateway, private val save: suspend (SpotifySession) -> Unit) {
+    private suspend fun commit(session: SpotifySession) = session.also { save(it) }
+
     suspend fun decide(
         session: SpotifySession, targets: Set<String>, defer: Boolean,
         laterUri: String? = null, skip: Boolean = false,
         available: List<SpotifyPlaylist> = session.destinations,
-    ) {
+    ): SpotifySession {
         check(session.pending == null) { "Resolve the pending change first." }
-        val uri = laterUri ?: session.current?.uri ?: return
+        val uri = laterUri ?: session.current?.uri ?: return session
         val index = session.later.indexOfFirst { it.track.uri == uri }
         val previous = session.later.getOrNull(index)
         require(laterUri == null || previous != null)
@@ -123,44 +130,54 @@ internal class SpotifySorter(private val gateway: SpotifyGateway, private val sa
         val mutations = if (defer || skip) emptyList() else chosen.map { SpotifyMutation(it, add = true) } +
             if (laterUri == null && session.removeFromSource && session.sourceId != SPOTIFY_LIKED && session.sourceId != SPOTIFY_MATCHED)
                 listOf(SpotifyMutation(session.sourceId, add = false)) else emptyList()
-        session.pending = SpotifyPending(SpotifyDecision(uri, chosen, defer, mutations, laterUri != null, previous, index, skip))
-        session.note = null
-        if (mutations.isNotEmpty()) save(session)
-        resume(session)
+        val next = session.copy(note = null,
+            pending = SpotifyPending(SpotifyDecision(uri, chosen, defer, mutations, laterUri != null, previous, index, skip)))
+        if (mutations.isNotEmpty()) save(next)
+        return resume(next)
     }
 
-    suspend fun resume(session: SpotifySession) {
-        val pending = session.pending ?: return
-        for (op in pending.decision.mutations.filterNot { it.complete }) {
-            apply(session, pending.decision.uri, op)
+    suspend fun resume(session: SpotifySession): SpotifySession {
+        val pending = session.pending ?: return session
+        var s = session
+        for (index in pending.decision.mutations.indices.filterNot { pending.decision.mutations[it].complete }) {
+            s = apply(s, index)
         }
-        val d = pending.decision
-        val remaining = session.later.filterNot { it.track.uri == d.uri }
-        if (pending.undo) {
-            if (!d.fromLater) session.cursor = (session.cursor - 1).coerceAtLeast(0)
-            session.later = if (d.previous == null) remaining else remaining.toMutableList().apply {
+        // Keep the completed mutations: Undo relies on their `changed` marks.
+        val d = checkNotNull(s.pending).decision
+        val remaining = s.later.filterNot { it.track.uri == d.uri }
+        val next = if (pending.undo) s.copy(
+            cursor = if (d.fromLater) s.cursor else (s.cursor - 1).coerceAtLeast(0),
+            later = if (d.previous == null) remaining else remaining.toMutableList().apply {
                 add(d.previousIndex.coerceIn(0, size), d.previous)
-            }
-            session.last = null
-        } else {
-            session.later = when {
-                d.deferred -> remaining + SpotifyDraft(d.previous?.track ?: checkNotNull(session.current),
-                    d.destinations, d.previous?.sourceName ?: session.sourceName)
-                d.skipped && !d.fromLater -> session.later
+            },
+            last = null,
+        ) else s.copy(
+            later = when {
+                d.deferred -> remaining + SpotifyDraft(d.previous?.track ?: checkNotNull(s.current),
+                    d.destinations, d.previous?.sourceName ?: s.sourceName)
+                d.skipped && !d.fromLater -> s.later
                 else -> remaining
-            }
-            if (!d.fromLater) session.cursor++
-            session.last = d
-        }
-        session.pending = null
-        save(session)
+            },
+            cursor = if (d.fromLater) s.cursor else s.cursor + 1,
+            last = d,
+        )
+        return commit(next.copy(pending = null))
     }
 
-    private suspend fun apply(session: SpotifySession, uri: String, op: SpotifyMutation) {
+    private fun SpotifySession.withMutation(index: Int, op: SpotifyMutation): SpotifySession {
+        val p = checkNotNull(pending)
+        val mutations = p.decision.mutations.toMutableList().also { it[index] = op }
+        return copy(pending = p.copy(decision = p.decision.copy(mutations = mutations)))
+    }
+
+    private suspend fun apply(session: SpotifySession, index: Int): SpotifySession {
+        val pending = checkNotNull(session.pending)
+        val uri = pending.decision.uri
+        val op = pending.decision.mutations[index]
         // A retry can arrive days after the first addition. Do not remove the
         // original if a destination has since lost the song.
-        if (!op.add && session.pending?.undo == false && op.playlistId == session.sourceId) {
-            for (id in session.pending!!.decision.destinations) {
+        if (!op.add && !pending.undo && op.playlistId == session.sourceId) {
+            for (id in pending.decision.destinations) {
                 check(uri in gateway.playlist(id).uris) { "A destination no longer contains this song. Keep it in the source or restore that entry first." }
             }
         }
@@ -171,73 +188,57 @@ internal class SpotifySorter(private val gateway: SpotifyGateway, private val sa
             if (!achieved) error("This playlist changed while a request was interrupted. Review it in Spotify before retrying.")
             // The API has no idempotency key. Never claim an ambiguous remote write as
             // ours: preserving someone else's edit is safer than removing it on Undo.
-            op.complete = true
-            op.changed = false
-            op.after = contents.snapshot
-            session.note = "An interrupted change is already reflected in Spotify. Undo will preserve that playlist entry because its author could not be verified."
-            save(session)
-            return
+            return commit(session.withMutation(index, op.copy(complete = true, changed = false, after = contents.snapshot)).copy(
+                note = "An interrupted change is already reflected in Spotify. Undo will preserve that playlist entry because its author could not be verified."))
         }
+        var journaled = session
+        var started = op
         if (!op.started) {
             if (op.expected != null && contents.snapshot != op.expected) error("A playlist changed since your swipe. Undo was paused to preserve those edits.")
-            if (achieved) {
-                op.complete = true; op.after = contents.snapshot
-                save(session)
-                return
-            }
+            if (achieved) return commit(session.withMutation(index, op.copy(complete = true, after = contents.snapshot)))
             if (!op.add && count > 1) error("The source contains this song more than once. Remove its duplicates in Spotify or keep the source unchanged.")
-            op.before = contents.snapshot
-            op.originalPosition = contents.uris.indexOf(uri)
-            op.started = true
-            save(session)
+            // Persist the intent before the write so an interrupted request is re-checked, never repeated blindly.
+            started = op.copy(before = contents.snapshot, originalPosition = contents.uris.indexOf(uri), started = true)
+            journaled = commit(session.withMutation(index, started))
         }
-        op.after = if (op.add) gateway.add(op.playlistId, uri, op.position)
+        val after = if (op.add) gateway.add(op.playlistId, uri, op.position)
             else gateway.remove(op.playlistId, uri, contents.snapshot)
-        op.changed = true
-        op.complete = true
-        save(session)
+        return commit(journaled.withMutation(index, started.copy(after = after, changed = true, complete = true)))
     }
 
-    suspend fun undo(session: SpotifySession) {
+    suspend fun undo(session: SpotifySession): SpotifySession {
         check(session.pending == null) { "Retry the pending change before undoing." }
-        val last = session.last ?: return
+        val last = session.last ?: return session
         val reverse = last.mutations.filter { it.changed }.asReversed().map {
             SpotifyMutation(it.playlistId, add = !it.add,
                 position = if (!it.add) it.originalPosition else null, expected = it.after)
         }
-        session.pending = SpotifyPending(last.copy(mutations = reverse), undo = true)
-        save(session)
-        resume(session)
+        return resume(commit(session.copy(pending = SpotifyPending(last.copy(mutations = reverse), undo = true))))
     }
 
-    suspend fun keepSource(session: SpotifySession) {
-        val pending = session.pending ?: return
+    suspend fun keepSource(session: SpotifySession): SpotifySession {
+        val pending = session.pending ?: return session
         check(!pending.undo && session.removeFromSource)
         val op = pending.decision.mutations.last()
         check(!op.add && op.playlistId == session.sourceId && !op.complete)
         check(pending.decision.mutations.dropLast(1).all { it.complete })
         val source = gateway.playlist(session.sourceId)
         check(pending.decision.uri in source.uris) { "The song is no longer in the source. Retry to reconcile the pending change." }
-        op.complete = true; op.changed = false; op.after = source.snapshot
-        save(session)
-        resume(session)
+        val kept = op.copy(complete = true, changed = false, after = source.snapshot)
+        return resume(commit(session.withMutation(pending.decision.mutations.lastIndex, kept)))
     }
 
-    suspend fun keepCurrentStateAfterUndoConflict(session: SpotifySession) {
+    suspend fun keepCurrentStateAfterUndoConflict(session: SpotifySession): SpotifySession {
         check(session.pending?.undo == true)
-        session.pending = null
-        session.last = null
-        session.note = "Undo was stopped. The current Spotify playlist contents were kept."
-        save(session)
+        return commit(session.copy(pending = null, last = null,
+            note = "Undo was stopped. The current Spotify playlist contents were kept."))
     }
 
-    suspend fun stopAdding(session: SpotifySession) {
+    suspend fun stopAdding(session: SpotifySession): SpotifySession {
         val pending = checkNotNull(session.pending)
         check(!pending.undo && pending.decision.mutations.none { !it.add && it.started })
-        session.pending = null
-        session.last = null
-        session.note = "Stopped adding. Existing Spotify changes remain. Choose playlists again or skip this song."
-        save(session)
+        return commit(session.copy(pending = null, last = null,
+            note = "Stopped adding. Existing Spotify changes remain. Choose playlists again or skip this song."))
     }
 }
 

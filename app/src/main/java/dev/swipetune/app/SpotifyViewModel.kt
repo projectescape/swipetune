@@ -249,16 +249,12 @@ internal class SpotifyViewModel(application: Application) : AndroidViewModel(app
         onStarted()
     }
 
-    private fun sessionAction(label: String, block: suspend (SpotifySession) -> Unit) = action(label) {
+    private fun sessionAction(label: String, block: suspend (SpotifySession) -> SpotifySession) = action(label) {
         val session = mutable.value.session ?: return@action
         check(mutable.value.connected && session.accountId == mutable.value.accountId) { "Reconnect the account that owns this session." }
-        // Never mutate the object currently rendered by Compose.
-        val copy = session.copy(pending = session.pending?.let { p ->
-            p.copy(decision = p.decision.copy(mutations = p.decision.mutations.map { it.copy() }))
-        })
         try {
-            block(copy)
-            val active = if (session.pending != null) synced(copy, mutable.value.confirmed) else copy
+            val next = block(session)
+            val active = if (session.pending != null) synced(next, mutable.value.confirmed) else next
             mutable.update { it.copy(session = active) }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
@@ -270,8 +266,7 @@ internal class SpotifyViewModel(application: Application) : AndroidViewModel(app
 
     fun decide(destinations: Set<String>, defer: Boolean, laterUri: String? = null, skip: Boolean = false, onDone: () -> Unit = {}) =
         sessionAction(if (skip || defer) "Saving progress…" else "Adding to playlists…") {
-            sorter.decide(it, destinations, defer, laterUri, skip, mutable.value.playlists)
-            onDone()
+            sorter.decide(it, destinations, defer, laterUri, skip, mutable.value.playlists).also { onDone() }
         }
     fun stopAdding() = sessionAction("Saving progress…") { sorter.stopAdding(it) }
     fun retry() = sessionAction("Checking pending changes…") { sorter.resume(it) }

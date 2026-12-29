@@ -9,12 +9,14 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 internal class SpotifyFailure(message: String) : Exception(message)
 internal data class SpotifyProfile(val account: String, val user: String, val name: String)
 
 internal class SpotifyApi(private val credentials: ServiceCredentials) : SpotifyGateway, RecordingCatalog<SpotifyTrack> {
-    private val playlistCache = mutableMapOf<String, SpotifyPlaylistContents>()
+    // Playlist reads and writes run on Dispatchers.IO and may overlap; updates go through computeIfPresent.
+    private val playlistCache = ConcurrentHashMap<String, SpotifyPlaylistContents>()
     private val scopes = "user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public user-modify-playback-state"
 
     fun connected() = credentials.read().optString("refresh_token").isNotBlank()
@@ -186,8 +188,8 @@ internal class SpotifyApi(private val credentials: ServiceCredentials) : Spotify
     override suspend fun add(id: String, uri: String, position: Int?): String {
         val snapshot = api("playlists/$id/items", "POST",
             JSONObject().put("uris", JSONArray(listOf(uri))).apply { position?.let { put("position", it) } }).getString("snapshot_id")
-        playlistCache[id]?.let { cached ->
-            playlistCache[id] = SpotifyPlaylistContents(snapshot, cached.uris.toMutableList().apply { add((position ?: size).coerceIn(0, size), uri) })
+        playlistCache.computeIfPresent(id) { _, cached ->
+            SpotifyPlaylistContents(snapshot, cached.uris.toMutableList().apply { add((position ?: size).coerceIn(0, size), uri) })
         }
         return snapshot
     }
@@ -195,7 +197,7 @@ internal class SpotifyApi(private val credentials: ServiceCredentials) : Spotify
     override suspend fun remove(id: String, uri: String, snapshot: String): String {
         val result = api("playlists/$id/items", "DELETE",
             JSONObject().put("items", JSONArray().put(JSONObject().put("uri", uri))).put("snapshot_id", snapshot)).getString("snapshot_id")
-        playlistCache[id]?.let { playlistCache[id] = SpotifyPlaylistContents(result, it.uris.filterNot { item -> item == uri }) }
+        playlistCache.computeIfPresent(id) { _, cached -> SpotifyPlaylistContents(result, cached.uris.filterNot { item -> item == uri }) }
         return result
     }
 
