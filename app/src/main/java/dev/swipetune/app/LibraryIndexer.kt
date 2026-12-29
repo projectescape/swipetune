@@ -15,12 +15,15 @@ import androidx.room.withTransaction
  * data. Writing a new scan's details first would let a different file at a reused URI vouch for
  * itself if the app stopped before the merged state was saved, so scans commit only after that.
  */
-class PendingIndex internal constructor(private val writes: List<suspend (Map<String, SongRef>) -> Unit>) {
+class PendingIndex internal constructor(private val writes: List<suspend (Map<String, SongRef>?) -> Unit>) {
     /**
-     * [saved] is the stored library by URI. Its tags and edits win over the scan's, which the merge
-     * may have changed (edits carried over to a re-matched song), so the index never undoes them.
+     * Without [saved], indexes the scan as it was read. With it (the stored library by URI, possibly
+     * empty) the snapshot is authoritative: only its songs are indexed, with its tags and edits, which
+     * the merge may have changed (edits carried over to a re-matched song). A scanned song the snapshot
+     * no longer has was removed after the scan and must not come back. The caller keeps saves from
+     * running until this returns, so [saved] is still what Room holds.
      */
-    suspend fun commit(saved: Map<String, SongRef> = emptyMap()) = writes.forEach { it(saved) }
+    suspend fun commit(saved: Map<String, SongRef>? = null) = writes.forEach { it(saved) }
 
     operator fun plus(other: PendingIndex) = PendingIndex(writes + other.writes)
 }
@@ -44,7 +47,7 @@ class LibraryIndexer(
         scanStartedMs: Long,
         folderPaths: Map<String, String> = emptyMap(),
     ) = PendingIndex(listOf { saved ->
-        index("saf:$rootUri", songs.map { saved[it.uri] ?: it }, scanStartedMs, folderPaths = folderPaths)
+        index("saf:$rootUri", songs.authoritative(saved, SongRef::uri) { _, song -> song }, scanStartedMs, folderPaths = folderPaths)
         database.libraryDao().putRoot(
             ScanRootEntity(rootUri, displayName, "saf", lastScanMs = System.currentTimeMillis()),
         )
@@ -58,7 +61,7 @@ class LibraryIndexer(
             transform(row.song)?.let { row.copy(song = it) }
         }
         return songs.map(IndexedTrack::song) to PendingIndex(listOf { saved ->
-            val final = songs.map { row -> saved[row.song.uri]?.let { row.copy(song = it) } ?: row }
+            val final = songs.authoritative(saved, { it.song.uri }) { row, song -> row.copy(song = song) }
             index(MEDIA_STORE_SOURCE, final.map(IndexedTrack::song), started, final)
             database.libraryDao().putRoot(
                 ScanRootEntity(MEDIA_STORE_ROOT, "Device audio", "media_store", lastScanMs = System.currentTimeMillis()),
@@ -217,6 +220,10 @@ class LibraryIndexer(
         const val MEDIA_STORE_SOURCE = "media_store"
     }
 }
+
+/** The scanned [this] as [saved] has it: unchanged without a snapshot, else only the snapshot's songs. */
+private inline fun <T> List<T>.authoritative(saved: Map<String, SongRef>?, uri: (T) -> String, with: (T, SongRef) -> T): List<T> =
+    if (saved == null) this else mapNotNull { item -> saved[uri(item)]?.let { with(item, it) } }
 
 internal data class IndexChanges(val changed: List<TrackEntity>, val missing: List<String>)
 
