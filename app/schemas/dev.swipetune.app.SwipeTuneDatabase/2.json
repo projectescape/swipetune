@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 2,
-    "identityHash": "b525d33766ded0c2e9247b65076253b4",
+    "identityHash": "c5b32e3d483917b42b4caf8ebf5dd442",
     "entities": [
       {
         "tableName": "tracks",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`uri` TEXT NOT NULL, `source` TEXT NOT NULL, `fileName` TEXT NOT NULL, `title` TEXT NOT NULL, `titleSort` TEXT NOT NULL, `artistDisplay` TEXT NOT NULL, `albumTitle` TEXT NOT NULL, `albumKey` TEXT NOT NULL, `folderName` TEXT NOT NULL, `folderPath` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `trackNumber` INTEGER NOT NULL, `discNumber` INTEGER NOT NULL, `year` INTEGER NOT NULL, `genreDisplay` TEXT NOT NULL, `codec` TEXT NOT NULL, `bitrate` INTEGER NOT NULL, `sampleRate` INTEGER NOT NULL, `replayGainTrackDb` REAL, `replayGainAlbumDb` REAL, `sizeBytes` INTEGER NOT NULL, `dateModifiedMs` INTEGER NOT NULL, `artworkKey` TEXT, `mediaStoreId` INTEGER, `lastIndexedMs` INTEGER NOT NULL, `missing` INTEGER NOT NULL, `albumArtist` TEXT NOT NULL DEFAULT '', `editJson` TEXT, PRIMARY KEY(`uri`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`uri` TEXT NOT NULL, `source` TEXT NOT NULL, `fileName` TEXT NOT NULL, `title` TEXT NOT NULL, `titleSort` TEXT NOT NULL, `artistDisplay` TEXT NOT NULL, `albumTitle` TEXT NOT NULL, `albumKey` TEXT NOT NULL, `folderName` TEXT NOT NULL, `folderPath` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `trackNumber` INTEGER NOT NULL, `discNumber` INTEGER NOT NULL, `year` INTEGER NOT NULL, `genreDisplay` TEXT NOT NULL, `codec` TEXT NOT NULL, `bitrate` INTEGER NOT NULL, `sampleRate` INTEGER NOT NULL, `replayGainTrackDb` REAL, `replayGainAlbumDb` REAL, `sizeBytes` INTEGER NOT NULL, `dateModifiedMs` INTEGER NOT NULL, `artworkKey` TEXT, `mediaStoreId` INTEGER, `lastIndexedMs` INTEGER NOT NULL, `missing` INTEGER NOT NULL, `albumArtist` TEXT NOT NULL DEFAULT '', `editJson` TEXT, `keptMissing` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`uri`))",
         "fields": [
           {
             "fieldPath": "uri",
@@ -171,6 +171,13 @@
             "fieldPath": "editJson",
             "columnName": "editJson",
             "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "keptMissing",
+            "columnName": "keptMissing",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
           }
         ],
         "primaryKey": {
@@ -788,7 +795,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b525d33766ded0c2e9247b65076253b4')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'c5b32e3d483917b42b4caf8ebf5dd442')"
     ]
   }
 }

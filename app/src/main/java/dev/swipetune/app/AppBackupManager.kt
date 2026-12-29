@@ -46,11 +46,12 @@ class AppBackupManager(
     }
 
     /**
-     * Validates a backup and restores its play history and playback settings. The returned
-     * library state is not trusted yet: the caller saves it and rescans, and the scan remaps
-     * its URIs to this device's files (see remapToScan) before anything can be deleted.
+     * Validates a backup in full, then restores its library state (through [saveState], called
+     * inside the same transaction), play history and playback settings. The restored state is not
+     * trusted yet: the caller rescans, and the scan remaps its URIs to this device's files (see
+     * remapToScan) before anything can be deleted.
      */
-    suspend fun restore(source: Uri): PersistedState {
+    suspend fun restore(source: Uri, saveState: suspend (PersistedState) -> Unit): PersistedState {
         var manifestText: String? = null
         var stateText: String? = null
         val lyrics = mutableMapOf<String, ByteArray>()
@@ -82,8 +83,12 @@ class AppBackupManager(
         // Restored under the source device's keys; the post-restore scan re-keys them with the songs.
         LyricsRepository(context).restoreAll(lyrics)
         database.withTransaction {
+            saveState(restored)
             database.libraryDao().clearPlayEvents()
             if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
+            // Restored events use the backup's IDs, like the restored state. The next scan matches both.
+            restored.mediaStoreVersion?.let { database.libraryDao().putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+                ?: database.libraryDao().deleteMarker(PLAY_EVENTS_MEDIA_STORE_MARKER)
             database.libraryDao().putMarker(AppMarkerEntity("last_explicit_restore", System.currentTimeMillis().toString()))
         }
         return restored
@@ -132,7 +137,7 @@ class AppBackupManager(
         )
     }
 
-    private companion object {
+    internal companion object {
         const val FORMAT = "dev.swipetune.backup"
         const val VERSION = 1
     }

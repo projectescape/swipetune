@@ -13,6 +13,10 @@ internal data class StateChanges(
     val library: List<SongRef>?,
     /** Songs that are new or whose tags or edits changed. */
     val songs: List<SongRef>,
+    /** Absent songs whose details are no longer kept ([PersistedState.missingSongs]). */
+    val missingSongsRemoved: List<String>,
+    /** Absent songs whose details are newly kept, or changed. */
+    val missingSongs: List<SongRef>,
     val decisions: DecisionChanges,
     val favoritesRemoved: List<String>,
     val favoritesAdded: List<String>,
@@ -24,7 +28,7 @@ internal data class StateChanges(
     val appearance: AppearanceSettings?,
 ) {
     val isEmpty: Boolean
-        get() = library == null && songs.isEmpty() && decisions.removed.isEmpty() && decisions.upserted.isEmpty() &&
+        get() = library == null && songs.isEmpty() && missingSongsRemoved.isEmpty() && missingSongs.isEmpty() && decisions.removed.isEmpty() && decisions.upserted.isEmpty() &&
             favoritesRemoved.isEmpty() && favoritesAdded.isEmpty() && playlistsRemoved.isEmpty() &&
             playlists.isEmpty() && queue == null && history == null && session == null && appearance == null
 }
@@ -81,6 +85,17 @@ internal fun stateChanges(before: PersistedState, after: PersistedState): StateC
         songs = after.songs.filter { old[it.uri] != it }
         if (after.songs.mapTo(hashSetOf(), SongRef::uri) != old.keys) library = after.songs
     }
+    var missingRemoved = emptyList<String>()
+    var missing = emptyList<SongRef>()
+    if (before.missingSongs !== after.missingSongs || before.songs !== after.songs) {
+        val old = before.missingSongs.associateBy(SongRef::uri)
+        // A song is either in the library or absent. A file listing it as both keeps it in the library.
+        val present = after.songs.mapTo(hashSetOf(), SongRef::uri)
+        val absent = after.missingSongs.filterNot { it.uri in present }
+        val kept = absent.mapTo(hashSetOf(), SongRef::uri)
+        missingRemoved = old.keys.filterNot(kept::contains)
+        missing = absent.filter { old[it.uri] != it }
+    }
     val decisions = if (before.decisions === after.decisions) DecisionChanges(emptyList(), emptyMap())
         else decisionChanges(before.decisions, after.decisions)
     val sameFavorites = before.favorites === after.favorites
@@ -89,6 +104,8 @@ internal fun stateChanges(before: PersistedState, after: PersistedState): StateC
     return StateChanges(
         library = library,
         songs = songs,
+        missingSongsRemoved = missingRemoved,
+        missingSongs = missing,
         decisions = decisions,
         favoritesRemoved = if (sameFavorites) emptyList() else before.favorites.filterNot(after.favorites::contains),
         favoritesAdded = if (sameFavorites) emptyList() else after.favorites.filterNot(before.favorites::contains),
