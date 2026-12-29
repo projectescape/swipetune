@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
 import androidx.media3.common.Metadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.extractor.metadata.id3.InternalFrame
@@ -30,6 +31,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.glance.appwidget.updateAll
+import kotlin.math.min
 import kotlin.math.pow
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
@@ -122,18 +124,20 @@ class PlaybackService : MediaLibraryService() {
                 audioEffects.apply(audioSessionId, featureStore.load())
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                // Container tags (M4A freeform atoms, FLAC and MP3 headers) only arrive as the selected
+                // format's static metadata, never through onMetadata. An untagged track gets unity gain.
+                applyReplayGain(replayGainTrackDb(tracks.selectedAudioMetadata()))
+            }
+
             override fun onMetadata(metadata: Metadata) {
+                // In-stream tags can still carry a gain; their absence says nothing about the track.
+                replayGainTrackDb(metadata)?.let(::applyReplayGain)
+            }
+
+            private fun applyReplayGain(gainDb: Float?) {
                 if (!featureStore.load().replayGainEnabled) return
-                val gainDb = (0 until metadata.length()).asSequence().mapNotNull { index ->
-                    when (val entry = metadata[index]) {
-                        is TextInformationFrame -> if (entry.description.equals("REPLAYGAIN_TRACK_GAIN", true)) entry.value.parseGainDb() else null
-                        is VorbisComment -> if (entry.key.equals("REPLAYGAIN_TRACK_GAIN", true)) entry.value.parseGainDb() else null
-                        // M4A/AAC files carry ReplayGain in iTunes freeform atoms (----:com.apple.iTunes:replaygain_track_gain).
-                        is InternalFrame -> if (entry.description.equals("REPLAYGAIN_TRACK_GAIN", true)) entry.text.parseGainDb() else null
-                        else -> null
-                    }
-                }.firstOrNull() ?: return
-                replayGainVolume = kotlin.math.min(1f, 10f.pow(gainDb / 20f))
+                replayGainVolume = replayGainFactor(gainDb)
                 player.volume = replayGainVolume
             }
 
@@ -271,7 +275,10 @@ class PlaybackService : MediaLibraryService() {
             val all = when {
                 parentId == ROOT -> rootFolders()
                 parentId == SONGS -> libraryDao.tracks().map(::playable)
-                parentId == ALBUMS -> libraryDao.albumsOnce().map { folder("album:${it.albumKey}", it.title, MediaMetadata.MEDIA_TYPE_ALBUM) }
+                parentId == ALBUMS -> libraryDao.albumsOnce().map {
+                    // Same-titled albums by different artists are only told apart by their credit.
+                    folder("album:${it.albumKey}", it.title, MediaMetadata.MEDIA_TYPE_ALBUM, artist = it.artist)
+                }
                 parentId == ARTISTS -> libraryDao.artistsOnce().map { folder("artist:${it.artist}", it.artist, MediaMetadata.MEDIA_TYPE_ARTIST) }
                 parentId == GENRES -> libraryDao.genresOnce().map { folder("genre:${it.genre}", it.genre, MediaMetadata.MEDIA_TYPE_GENRE) }
                 parentId == FOLDERS -> libraryDao.foldersOnce().map { folder("folder:${it.folderPath}", it.folderName, MediaMetadata.MEDIA_TYPE_FOLDER_MIXED) }
@@ -333,11 +340,14 @@ class PlaybackService : MediaLibraryService() {
         )
     }
 
-    private fun folder(id: String, title: String, mediaType: Int): MediaItem = MediaItem.Builder()
+    private fun folder(id: String, title: String, mediaType: Int, artist: String? = null): MediaItem = MediaItem.Builder()
         .setMediaId(id)
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title)
+                .setArtist(artist)
+                .setAlbumArtist(artist)
+                .setSubtitle(artist)
                 .setIsBrowsable(true)
                 .setIsPlayable(false)
                 .setMediaType(mediaType)
@@ -462,5 +472,28 @@ class PlaybackService : MediaLibraryService() {
         const val FOLDERS = "folders"
     }
 }
+
+/** ReplayGain track gain in dB from ID3 TXXX, Vorbis comment or MP4 freeform tags; null when untagged. */
+internal fun replayGainTrackDb(metadata: Metadata?): Float? {
+    metadata ?: return null
+    return (0 until metadata.length()).firstNotNullOfOrNull { index ->
+        when (val entry = metadata[index]) {
+            is TextInformationFrame -> if (entry.description.equals(TRACK_GAIN, true)) entry.values.firstOrNull()?.parseGainDb() else null
+            is VorbisComment -> if (entry.key.equals(TRACK_GAIN, true)) entry.value.parseGainDb() else null
+            // M4A/AAC files carry ReplayGain in iTunes freeform atoms (----:com.apple.iTunes:replaygain_track_gain).
+            is InternalFrame -> if (entry.description.equals(TRACK_GAIN, true)) entry.text.parseGainDb() else null
+            else -> null
+        }
+    }
+}
+
+/** Never amplifies: positive gains would clip without a limiter. */
+internal fun replayGainFactor(gainDb: Float?): Float = gainDb?.let { min(1f, 10f.pow(it / 20f)) } ?: 1f
+
+internal fun Tracks.selectedAudioMetadata(): Metadata? = groups
+    .firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+    ?.let { group -> (0 until group.length).firstOrNull(group::isTrackSelected)?.let { group.getTrackFormat(it).metadata } }
+
+private const val TRACK_GAIN = "REPLAYGAIN_TRACK_GAIN"
 
 private fun String.parseGainDb(): Float? = Regex("[-+]?\\d+(?:\\.\\d+)?").find(this)?.value?.toFloatOrNull()
