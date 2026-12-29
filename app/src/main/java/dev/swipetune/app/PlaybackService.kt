@@ -474,6 +474,7 @@ class PlaybackService : MediaLibraryService() {
 }
 
 /** ReplayGain track gain in dB from ID3 TXXX, Vorbis comment or MP4 freeform tags; null when untagged. */
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal fun replayGainTrackDb(metadata: Metadata?): Float? {
     metadata ?: return null
     return (0 until metadata.length()).firstNotNullOfOrNull { index ->
@@ -490,6 +491,7 @@ internal fun replayGainTrackDb(metadata: Metadata?): Float? {
 /** Never amplifies: positive gains would clip without a limiter. */
 internal fun replayGainFactor(gainDb: Float?): Float = gainDb?.let { min(1f, 10f.pow(it / 20f)) } ?: 1f
 
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal fun Tracks.selectedAudioMetadata(): Metadata? = groups
     .firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
     ?.let { group -> (0 until group.length).firstOrNull(group::isTrackSelected)?.let { group.getTrackFormat(it).metadata } }
