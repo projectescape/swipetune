@@ -64,6 +64,8 @@ data class PersistedState(
     val albumSort: AlbumSort = AlbumSort.TRACK,
     /** MediaStore database the saved content:// IDs belong to. IDs from another database mean other files. */
     val mediaStoreVersion: String? = null,
+    /** Details of absent songs that still carry user data, so the file can be checked before that data is applied again. */
+    val missingSongs: List<SongRef> = emptyList(),
 )
 
 data class AppUiState(
@@ -96,6 +98,7 @@ data class AppUiState(
     val compactLibraryRows: Boolean = false,
     val albumSort: AlbumSort = AlbumSort.TRACK,
     val mediaStoreVersion: String? = null,
+    val missingSongs: List<SongRef> = emptyList(),
     val playbackPreferences: PlaybackPreferences = PlaybackPreferences(),
     val recentHistory: List<HistorySummary> = emptyList(),
     val lyrics: List<LyricLine> = emptyList(),

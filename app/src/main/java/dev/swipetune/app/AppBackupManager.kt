@@ -68,6 +68,9 @@ class AppBackupManager(
         database.withTransaction {
             database.libraryDao().clearPlayEvents()
             if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
+            // Restored events use the backup's IDs, like the restored state. The next scan matches both.
+            restored.mediaStoreVersion?.let { database.libraryDao().putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+                ?: database.libraryDao().deleteMarker(PLAY_EVENTS_MEDIA_STORE_MARKER)
             database.libraryDao().putMarker(AppMarkerEntity("last_explicit_restore", System.currentTimeMillis().toString()))
         }
         return restored
