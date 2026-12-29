@@ -325,6 +325,16 @@ internal fun ExpressiveSwipeTuneApp(viewModel: MusicViewModel, onChooseFolder: (
                 FullPlayerOverlay(state, viewModel, onDismiss = { showPlayer = false })
             }
             ImproveLibrary(state, viewModel)
+            // A dialog, not a snackbar: it must stay until read, and must not block transient messages.
+            state.recoveryNotice?.let { notice ->
+                AlertDialog(
+                    onDismissRequest = viewModel::dismissRecoveryNotice,
+                    icon = { Icon(Icons.Default.Warning, null) },
+                    title = { Text("Library state was reset") },
+                    text = { Text(notice) },
+                    confirmButton = { TextButton(onClick = viewModel::dismissRecoveryNotice) { Text("OK") } },
+                )
+            }
             if (showPlayer) SnackbarHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 60.dp))
         }
     }
