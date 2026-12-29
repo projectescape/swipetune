@@ -13,8 +13,14 @@ class LibraryIndexer(
     private val context: Context,
     private val database: SwipeTuneDatabase = SwipeTuneDatabase.get(context),
 ) {
-    suspend fun replaceSafRoot(rootUri: String, displayName: String, songs: List<SongRef>, scanStartedMs: Long) {
-        index("saf:$rootUri", songs, scanStartedMs)
+    suspend fun replaceSafRoot(
+        rootUri: String,
+        displayName: String,
+        songs: List<SongRef>,
+        scanStartedMs: Long,
+        folderPaths: Map<String, String> = emptyMap(),
+    ) {
+        index("saf:$rootUri", songs, scanStartedMs, folderPaths = folderPaths)
         database.libraryDao().putRoot(
             ScanRootEntity(rootUri, displayName, "saf", lastScanMs = System.currentTimeMillis()),
         )
@@ -38,13 +44,14 @@ class LibraryIndexer(
         songs: List<SongRef>,
         scanStartedMs: Long,
         enriched: List<IndexedTrack> = emptyList(),
+        folderPaths: Map<String, String> = emptyMap(),
     ) {
         val enrichedByUri = enriched.associateBy { it.song.uri }
         val albumArtists = songs.associate { it.albumGroupKey to it.albumArtist }
         val tracks = songs.map { song ->
             val detail = enrichedByUri[song.uri]
             song.toEntity(source, scanStartedMs).copy(
-                folderPath = detail?.folderPath ?: song.folderName,
+                folderPath = detail?.folderPath ?: folderPaths[song.uri] ?: song.folderName,
                 sizeBytes = detail?.sizeBytes ?: 0,
                 dateModifiedMs = detail?.dateModifiedMs ?: 0,
                 mediaStoreId = detail?.mediaStoreId,
@@ -186,12 +193,30 @@ class LibraryIndexer(
 internal data class IndexChanges(val changed: List<TrackEntity>, val missing: List<String>)
 
 internal fun indexChanges(previous: List<TrackEntity>, incoming: List<TrackEntity>): IndexChanges {
+    // An empty scan means the source is unavailable, not that every file was deleted (see
+    // scanLooksUnavailable). Room is the library's only copy, so it must not be emptied.
+    if (incoming.isEmpty()) return IndexChanges(emptyList(), emptyList())
     val remaining = previous.associateByTo(hashMapOf(), TrackEntity::uri)
     val changed = incoming.filter { track ->
         val old = remaining.remove(track.uri)
         old == null || old.copy(lastIndexedMs = track.lastIndexedMs) != track
     }
     return IndexChanges(changed, remaining.keys.toList())
+}
+
+/**
+ * Folder of a file picked through the system folder picker, unique on the device so two
+ * folders with the same name stay apart. Path-style document IDs ("primary:Music/Rock/a.mp3")
+ * give the real location, matching MediaStore's RELATIVE_PATH for internal storage. Opaque IDs
+ * ("msf:42") fall back to the path walked from the picked folder.
+ */
+internal fun documentFolderPath(documentId: String?, fileName: String, walkedPath: String): String {
+    val id = documentId ?: return walkedPath
+    val volume = id.substringBefore(':', missingDelimiterValue = "")
+    val path = id.substringAfter(':', missingDelimiterValue = "")
+    if (volume.isEmpty() || !(path == fileName || path.endsWith("/$fileName"))) return walkedPath
+    val folder = path.substringBeforeLast('/', missingDelimiterValue = "").trim('/')
+    return if (volume == "primary") folder else "$volume:$folder"
 }
 
 // Split only on unambiguous credit separators. Commas and "&" are part of many real names

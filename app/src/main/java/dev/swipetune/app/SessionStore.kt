@@ -2,117 +2,266 @@ package dev.swipetune.app
 
 import android.content.Context
 import android.util.AtomicFile
+import androidx.core.content.edit
+import androidx.room.withTransaction
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
-class SessionStore(context: Context) {
-    private val file = AtomicFile(context.filesDir.resolve("swipetune-state.json"))
+/**
+ * Library and user data, stored in Room. Appearance settings live in SharedPreferences.
+ *
+ * Until 0.7 this was a single swipetune-state.json rewritten on every action. The first
+ * [load] after upgrading imports that file once (see [importLegacyJson]) and keeps it as
+ * swipetune-state.migrated.json.
+ */
+class SessionStore(
+    context: Context,
+    private val database: SwipeTuneDatabase = SwipeTuneDatabase.get(context),
+) {
+    private val filesDir = context.filesDir
+    private val legacyFile = AtomicFile(filesDir.resolve(LEGACY_FILE))
+    private val appearanceStore = AppearanceStore(context)
+    private val dao get() = database.libraryDao()
 
     /** Set when the saved state could not be read and was moved aside instead of overwritten. */
-    var recoveryNotice: String? = null
-        private set
+    val recoveryNotice: String? get() = notice
 
-    fun load(): PersistedState {
-        if (!file.baseFile.exists()) return PersistedState()
-        return try {
-            parsePersistedState(file.readFully().toString(Charsets.UTF_8))
-        } catch (error: Exception) {
-            // Never let the next save silently overwrite the only copy of the user's library state.
-            val kept = file.baseFile.resolveSibling("swipetune-state.corrupt-${System.currentTimeMillis()}.json")
-            val moved = file.baseFile.renameTo(kept)
-            android.util.Log.e("SwipeTune", "Couldn't read saved state", error)
-            recoveryNotice = if (moved) {
-                "Your saved library state couldn’t be read, so SwipeTune started fresh. The damaged copy was kept as ${kept.name}."
-            } else {
-                "Your saved library state couldn’t be read, so SwipeTune started fresh."
+    suspend fun load(): PersistedState {
+        importLegacyJson()
+        return read()
+    }
+
+    /** The pre-Room JSON state, read without changing anything. Only for showing data when Room can't open. */
+    fun legacySnapshot(): PersistedState? = listOf(legacyFile, AtomicFile(filesDir.resolve(MIGRATED_FILE)))
+        .firstNotNullOfOrNull { file ->
+            runCatching { parsePersistedState(file.readFully().toString(Charsets.UTF_8)) }.getOrNull()
+        }
+
+    /** Applies only the difference between two snapshots, atomically. [before] must be what Room holds. */
+    suspend fun write(before: PersistedState, after: PersistedState) {
+        val changes = stateChanges(before, after)
+        if (changes.isEmpty) return
+        database.withTransaction { apply(changes, System.currentTimeMillis()) }
+        changes.appearance?.let(appearanceStore::save)
+    }
+
+    private suspend fun read(): PersistedState = database.withTransaction {
+        val dao = dao
+        val items = dao.playlistItems().groupBy(PlaylistItemEntity::playlistId, PlaylistItemEntity::trackUri)
+        val session = dao.libraryState()
+        PersistedState(
+            folderUri = session?.folderUri,
+            // The order scans produce. Every screen sorts for itself.
+            songs = dao.presentTracks().map(TrackEntity::toSongRef).sortedBy { it.title.lowercase() },
+            decisions = dao.decisions().mapNotNull { row -> row.decision.toDecision()?.let { row.trackUri to it } }.toMap(),
+            swipeOrder = dao.reviewQueue(),
+            swipeCursor = session?.swipeCursor ?: 0,
+            history = dao.reviewHistory().mapNotNull { row -> row.decision.toDecision()?.let { ReviewEntry(row.trackUri, it) } },
+            reviewFolderName = session?.reviewFolderName,
+            favorites = dao.favoriteUris().toCollection(LinkedHashSet()),
+            playlists = dao.playlists().map { UserPlaylist(it.id, it.name, items[it.id].orEmpty(), it.coverUri) },
+            mediaStoreVersion = session?.mediaStoreVersion,
+        ).with(appearanceStore.load())
+    }
+
+    private suspend fun apply(changes: StateChanges, now: Long) {
+        val dao = dao
+        var songs = changes.songs
+        changes.library?.let { library ->
+            // Compare against the table rather than the previous snapshot, so rows left by an
+            // older version or another source can't stay visible to Android Auto.
+            val present = dao.presentUris().toHashSet()
+            val keep = library.mapTo(hashSetOf(), SongRef::uri)
+            present.filterNot(keep::contains).chunked(SQL_BATCH).forEach { dao.markMissing(it) }
+            songs = (songs + library.filterNot { it.uri in present }).distinctBy(SongRef::uri)
+        }
+        songs.forEach { song ->
+            val updated = dao.updateSong(
+                song.uri, song.fileName, song.title, song.title.lowercase(), song.artist, song.album,
+                song.albumGroupKey, song.albumArtist, song.folderName, song.genre, song.durationMs,
+                song.trackNumber, song.discNumber, song.edit?.json()?.toString(),
+            )
+            // Known only from saved state (a restore, or the legacy import): keep it until a scan replaces it.
+            if (updated == 0) dao.insertTrack(song.toEntity(SAVED_SOURCE, now))
+        }
+
+        changes.decisions.removed.chunked(SQL_BATCH).forEach { dao.deleteReviewDecisions(it) }
+        if (changes.decisions.upserted.isNotEmpty()) {
+            dao.putReviewDecisions(changes.decisions.upserted.map { (uri, decision) -> ReviewDecisionEntity(uri, decision.name, now) })
+        }
+
+        changes.favoritesRemoved.chunked(SQL_BATCH).forEach { dao.deleteFavorites(it) }
+        if (changes.favoritesAdded.isNotEmpty()) dao.putFavorites(changes.favoritesAdded.map { FavoriteEntity(it, now) })
+
+        changes.playlistsRemoved.chunked(SQL_BATCH).forEach { ids ->
+            ids.forEach { dao.trimPlaylist(it, 0) }
+            dao.deletePlaylists(ids)
+        }
+        changes.playlists.forEach { (playlist, position, items) ->
+            if (dao.updatePlaylist(playlist.id, playlist.name, playlist.coverUri, position, now) == 0) {
+                dao.insertPlaylist(PlaylistEntity(playlist.id, playlist.name, now, now, playlist.coverUri, position = position))
             }
-            PersistedState()
+            items?.let { edit ->
+                dao.trimPlaylist(playlist.id, edit.keep)
+                if (edit.tail.isNotEmpty()) dao.putPlaylistItems(edit.tail.mapIndexed { index, uri ->
+                    PlaylistItemEntity(playlist.id, uri, edit.keep + index, now)
+                })
+            }
+        }
+
+        changes.queue?.let { edit ->
+            dao.trimReviewQueue(edit.keep)
+            if (edit.tail.isNotEmpty()) dao.putReviewQueue(edit.tail.mapIndexed { index, uri -> ReviewQueueEntity(edit.keep + index, uri) })
+        }
+        changes.history?.let { edit ->
+            dao.trimReviewHistory(edit.keep)
+            if (edit.tail.isNotEmpty()) dao.putReviewHistory(edit.tail.mapIndexed { index, entry ->
+                ReviewHistoryEntity(edit.keep + index, entry.uri, entry.decision.name)
+            })
+        }
+        changes.session?.let {
+            dao.putLibraryState(LibraryStateEntity(0, it.folderUri, it.mediaStoreVersion, it.reviewFolderName, it.swipeCursor))
         }
     }
 
-    fun save(state: PersistedState) {
-        val root = JSONObject().apply {
-            put("folderUri", state.folderUri ?: "")
-            put("songs", JSONArray().apply {
-                state.songs.forEach { song ->
-                    put(JSONObject().apply {
-                        put("uri", song.uri)
-                        put("fileName", song.fileName)
-                        put("title", song.title)
-                        put("artist", song.artist)
-                        put("album", song.album)
-                        put("albumArtist", song.albumArtist)
-                        put("folderName", song.folderName)
-                        put("genre", song.genre)
-                        put("durationMs", song.durationMs)
-                        put("discNumber", song.discNumber)
-                        put("trackNumber", song.trackNumber)
-                        song.edit?.let { put("edit", it.json()) }
-                    })
-                }
-            })
-            put("decisions", JSONObject().apply {
-                state.decisions.forEach { (uri, decision) -> put(uri, decision.name) }
-            })
-            put("swipeOrder", JSONArray(state.swipeOrder))
-            put("swipeCursor", state.swipeCursor)
-            put("history", JSONArray().apply {
-                state.history.forEach { entry ->
-                    put(JSONObject().put("uri", entry.uri).put("decision", entry.decision.name))
-                }
-            })
-            put("reviewFolderName", state.reviewFolderName ?: "")
-            put("favorites", JSONArray(state.favorites.toList()))
-            put("playlists", JSONArray().apply {
-                state.playlists.forEach { playlist ->
-                    put(
-                        JSONObject()
-                            .put("id", playlist.id)
-                            .put("name", playlist.name)
-                            .put("songs", JSONArray(playlist.songUris))
-                            .put("coverUri", playlist.coverUri ?: ""),
-                    )
-                }
-            })
-            put("themeMode", state.themeMode.name)
-            put("dynamicColor", state.dynamicColor)
-            put("artworkAtmosphere", state.artworkAtmosphere)
-            put("expressiveMotion", state.expressiveMotion)
-            put("albumSort", state.albumSort.name)
-            put("mediaStoreVersion", state.mediaStoreVersion ?: "")
-            put("compactLibraryRows", state.compactLibraryRows)
+    /**
+     * One-time import of the pre-Room JSON state. Room becomes exactly what the file described,
+     * in one transaction, so a crash part-way leaves the import to be retried in full. The file
+     * that Room's v1 schema mirrored was always the source of truth, so it wins every conflict.
+     */
+    private suspend fun importLegacyJson() = importLock.withLock {
+        if (dao.marker(JSON_IMPORT_MARKER) != null) return@withLock
+        val backup = File(legacyFile.baseFile.path + ".bak")
+        if (!legacyFile.baseFile.exists() && !backup.exists()) {
+            dao.putMarker(AppMarkerEntity(JSON_IMPORT_MARKER, "none"))
+            return@withLock
         }
-        val output = file.startWrite()
-        try {
-            output.write(root.toString().toByteArray(Charsets.UTF_8))
-            file.finishWrite(output)
-        } catch (error: Throwable) {
-            file.failWrite(output)
-            throw error
+        val imported = try {
+            parsePersistedState(legacyFile.readFully().toString(Charsets.UTF_8))
+        } catch (error: Exception) {
+            // Never import or overwrite a damaged copy. Room's own rows (tracks, and the user data
+            // the old version mirrored) are kept, which is more than older versions could recover.
+            val kept = filesDir.resolve("swipetune-state.corrupt-${System.currentTimeMillis()}.json")
+            val moved = legacyFile.baseFile.renameTo(kept)
+            android.util.Log.e("SwipeTune", "Couldn't read saved state", error)
+            notice = if (moved) {
+                "Your saved library state couldn’t be read, so SwipeTune kept what it could. The damaged copy was kept as ${kept.name}."
+            } else {
+                "Your saved library state couldn’t be read, so SwipeTune kept what it could."
+            }
+            dao.putMarker(AppMarkerEntity(JSON_IMPORT_MARKER, "corrupt"))
+            return@withLock
+        }
+        // Idempotent and outside the transaction: a retry rewrites the same values.
+        appearanceStore.save(imported.appearance)
+        database.withTransaction {
+            apply(stateChanges(read(), imported), System.currentTimeMillis())
+            dao.putMarker(AppMarkerEntity(JSON_IMPORT_MARKER, System.currentTimeMillis().toString()))
+        }
+        // Kept, not deleted, so a bug in this release can't lose the only other copy.
+        if (!legacyFile.baseFile.renameTo(filesDir.resolve(MIGRATED_FILE))) {
+            android.util.Log.w("SwipeTune", "Imported $LEGACY_FILE but couldn't rename it")
         }
     }
 
-    fun exportJson(): String = if (file.baseFile.exists()) {
-        file.readFully().toString(Charsets.UTF_8)
-    } else {
-        save(PersistedState())
-        file.readFully().toString(Charsets.UTF_8)
-    }
-
-    fun importJson(json: String): PersistedState {
-        // Validate fully before replacing anything: an unrelated or truncated file must not wipe the library.
-        val parsed = parsePersistedState(json, strict = true)
-        val output = file.startWrite()
-        try {
-            output.write(json.toByteArray(Charsets.UTF_8))
-            file.finishWrite(output)
-        } catch (error: Throwable) {
-            file.failWrite(output)
-            throw error
+    companion object {
+        internal fun reportCorruptDatabase(keptAs: String) {
+            notice = "Your saved library couldn’t be read, so SwipeTune started fresh. The damaged copy was kept as $keptAs."
         }
-        return parsed
+
+        private val importLock = Mutex()
+        @Volatile private var notice: String? = null
+        internal const val LEGACY_FILE = "swipetune-state.json"
+        internal const val MIGRATED_FILE = "swipetune-state.migrated.json"
+        internal const val JSON_IMPORT_MARKER = "json_state_import_v2"
+        internal const val SAVED_SOURCE = "saved"
+        // Older Android SQLite builds only permit 999 bind parameters per statement.
+        private const val SQL_BATCH = 900
     }
 }
+
+private fun String.toDecision() = ReviewDecision.entries.firstOrNull { it.name == this }
+
+internal class AppearanceStore(context: Context) {
+    private val preferences = context.getSharedPreferences("appearance", Context.MODE_PRIVATE)
+
+    fun load(): AppearanceSettings {
+        val defaults = AppearanceSettings()
+        return AppearanceSettings(
+            themeMode = ThemeMode.entries.firstOrNull { it.name == preferences.getString("theme", null) } ?: defaults.themeMode,
+            dynamicColor = preferences.getBoolean("dynamic_color", defaults.dynamicColor),
+            artworkAtmosphere = preferences.getBoolean("artwork_atmosphere", defaults.artworkAtmosphere),
+            expressiveMotion = preferences.getBoolean("expressive_motion", defaults.expressiveMotion),
+            compactLibraryRows = preferences.getBoolean("compact_rows", defaults.compactLibraryRows),
+            albumSort = AlbumSort.entries.firstOrNull { it.name == preferences.getString("album_sort", null) } ?: defaults.albumSort,
+        )
+    }
+
+    fun save(value: AppearanceSettings) = preferences.edit(commit = true) {
+        putString("theme", value.themeMode.name)
+        putBoolean("dynamic_color", value.dynamicColor)
+        putBoolean("artwork_atmosphere", value.artworkAtmosphere)
+        putBoolean("expressive_motion", value.expressiveMotion)
+        putBoolean("compact_rows", value.compactLibraryRows)
+        putString("album_sort", value.albumSort.name)
+    }
+}
+
+/** The state.json shape used by 0.7 and earlier, still the format inside backups. */
+internal fun encodePersistedState(state: PersistedState): String = JSONObject().apply {
+    put("folderUri", state.folderUri ?: "")
+    put("songs", JSONArray().apply {
+        state.songs.forEach { song ->
+            put(JSONObject().apply {
+                put("uri", song.uri)
+                put("fileName", song.fileName)
+                put("title", song.title)
+                put("artist", song.artist)
+                put("album", song.album)
+                put("albumArtist", song.albumArtist)
+                put("folderName", song.folderName)
+                put("genre", song.genre)
+                put("durationMs", song.durationMs)
+                put("discNumber", song.discNumber)
+                put("trackNumber", song.trackNumber)
+                song.edit?.let { put("edit", it.json()) }
+            })
+        }
+    })
+    put("decisions", JSONObject().apply {
+        state.decisions.forEach { (uri, decision) -> put(uri, decision.name) }
+    })
+    put("swipeOrder", JSONArray(state.swipeOrder))
+    put("swipeCursor", state.swipeCursor)
+    put("history", JSONArray().apply {
+        state.history.forEach { entry ->
+            put(JSONObject().put("uri", entry.uri).put("decision", entry.decision.name))
+        }
+    })
+    put("reviewFolderName", state.reviewFolderName ?: "")
+    put("favorites", JSONArray(state.favorites.toList()))
+    put("playlists", JSONArray().apply {
+        state.playlists.forEach { playlist ->
+            put(
+                JSONObject()
+                    .put("id", playlist.id)
+                    .put("name", playlist.name)
+                    .put("songs", JSONArray(playlist.songUris))
+                    .put("coverUri", playlist.coverUri ?: ""),
+            )
+        }
+    })
+    put("themeMode", state.themeMode.name)
+    put("dynamicColor", state.dynamicColor)
+    put("artworkAtmosphere", state.artworkAtmosphere)
+    put("expressiveMotion", state.expressiveMotion)
+    put("albumSort", state.albumSort.name)
+    put("mediaStoreVersion", state.mediaStoreVersion ?: "")
+    put("compactLibraryRows", state.compactLibraryRows)
+}.toString()
 
 internal fun parsePersistedState(text: String, strict: Boolean = false): PersistedState {
     val root = JSONObject(text)
@@ -172,7 +321,7 @@ private fun JSONArray?.toSongList(): List<SongRef> = buildList {
             ),
         )
     }
-}
+}.distinctBy(SongRef::uri)
 
 private fun JSONArray?.toStringList(): List<String> = buildList {
     val array = this@toStringList ?: return@buildList
@@ -197,4 +346,4 @@ private fun JSONArray?.toPlaylists(): List<UserPlaylist> = buildList {
         val name = item.optString("name").takeIf(String::isNotBlank) ?: return@repeat
         add(UserPlaylist(id, name, item.optJSONArray("songs").toStringList(), item.optString("coverUri").takeIf(String::isNotBlank)))
     }
-}
+}.distinctBy(UserPlaylist::id)

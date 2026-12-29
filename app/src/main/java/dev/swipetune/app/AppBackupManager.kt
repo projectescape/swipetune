@@ -15,8 +15,9 @@ class AppBackupManager(
     private val context: Context,
     private val database: SwipeTuneDatabase = SwipeTuneDatabase.get(context),
 ) {
+    /** Same state.json shape as 0.7 and earlier, so older backups and versions stay compatible. */
     suspend fun export(destination: Uri) {
-        val state = SessionStore(context).exportJson()
+        val state = encodePersistedState(SessionStore(context, database).load())
         val preferences = PlaybackPreferencesStore(context).load()
         val events = database.libraryDao().playEventsOnce()
         val manifest = JSONObject()
@@ -38,6 +39,11 @@ class AppBackupManager(
         } ?: error("Could not open the backup destination")
     }
 
+    /**
+     * Validates a backup and restores its play history and playback settings. The returned
+     * library state is not trusted yet: the caller saves it and rescans, and the scan remaps
+     * its URIs to this device's files (see remapToScan) before anything can be deleted.
+     */
     suspend fun restore(source: Uri): PersistedState {
         var manifestText: String? = null
         var stateText: String? = null
@@ -58,12 +64,12 @@ class AppBackupManager(
         require(manifest.optString("format") == FORMAT) { "This is not a SwipeTune backup" }
         require(manifest.optInt("version") <= VERSION) { "This backup was created by a newer SwipeTune version" }
         val stateJson = stateText ?: error("Backup state is missing")
-        JSONObject(stateJson)
+        // Validate fully before replacing anything: an unrelated or truncated file must not wipe the library.
+        val restored = parsePersistedState(stateJson, strict = true)
         val eventsJson = manifest.optJSONArray("events") ?: JSONArray()
         val events = buildList {
             repeat(eventsJson.length()) { index -> eventsJson.optJSONObject(index)?.toPlayEvent()?.let(::add) }
         }
-        val restored = SessionStore(context).importJson(stateJson)
         manifest.optJSONObject("playback")?.toPlaybackPreferences()?.let(PlaybackPreferencesStore(context)::save)
         database.withTransaction {
             database.libraryDao().clearPlayEvents()

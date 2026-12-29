@@ -112,17 +112,48 @@ data class AppUiState(
     val lyrics: List<LyricLine> = emptyList(),
     val selectedSongUris: Set<String> = emptySet(),
 ) {
-    val visibleSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.filter { decisions[it.uri] != ReviewDecision.REJECTED } }
+    // Copies of the state share their song list and decisions, so derived views are memoized by
+    // identity across copies. A playback tick no longer rebuilds them, or scans the library.
+    val songsByUri: Map<String, SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { byUri(songs, Unit) }
 
-    val rejectedSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.filter { decisions[it.uri] == ReviewDecision.REJECTED } }
+    fun song(uri: String?): SongRef? = uri?.let(songsByUri::get)
 
-    val acceptedSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.filter { decisions[it.uri] == ReviewDecision.KEPT } }
+    val visibleSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { visible(songs, decisions) }
 
-    val currentSwipeSong: SongRef? by lazy(LazyThreadSafetyMode.PUBLICATION) { swipeOrder.getOrNull(swipeCursor)?.let { uri -> songs.firstOrNull { it.uri == uri } } }
+    val rejectedSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { rejected(songs, decisions) }
+
+    val acceptedSongs: List<SongRef> by lazy(LazyThreadSafetyMode.PUBLICATION) { accepted(songs, decisions) }
+
+    val currentSwipeSong: SongRef? by lazy(LazyThreadSafetyMode.PUBLICATION) { song(swipeOrder.getOrNull(swipeCursor)) }
 
     val reviewedCount: Int get() = decisions.size
 
-    val nowPlayingSong: SongRef? by lazy(LazyThreadSafetyMode.PUBLICATION) { songs.firstOrNull { it.uri == nowPlayingUri } }
+    val nowPlayingSong: SongRef? by lazy(LazyThreadSafetyMode.PUBLICATION) { song(nowPlayingUri) }
 
     fun isFavorite(song: SongRef): Boolean = song.uri in favorites
+
+    private companion object {
+        val byUri = IdentityMemo<List<SongRef>, Unit, Map<String, SongRef>> { songs, _ -> songs.associateBy(SongRef::uri) }
+        val visible = IdentityMemo<List<SongRef>, Map<String, ReviewDecision>, List<SongRef>> { songs, decisions ->
+            songs.filter { decisions[it.uri] != ReviewDecision.REJECTED }
+        }
+        val rejected = IdentityMemo<List<SongRef>, Map<String, ReviewDecision>, List<SongRef>> { songs, decisions ->
+            songs.filter { decisions[it.uri] == ReviewDecision.REJECTED }
+        }
+        val accepted = IdentityMemo<List<SongRef>, Map<String, ReviewDecision>, List<SongRef>> { songs, decisions ->
+            songs.filter { decisions[it.uri] == ReviewDecision.KEPT }
+        }
+    }
+}
+
+/** Remembers the value derived from the most recent pair of inputs, compared by identity. */
+internal class IdentityMemo<A : Any, B : Any, V>(private val compute: (A, B) -> V) {
+    private class Entry<A, B, V>(val a: A, val b: B, val value: V)
+
+    @Volatile private var last: Entry<A, B, V>? = null
+
+    operator fun invoke(a: A, b: B): V {
+        last?.let { if (it.a === a && it.b === b) return it.value }
+        return compute(a, b).also { last = Entry(a, b, it) }
+    }
 }

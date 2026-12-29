@@ -19,29 +19,39 @@ class MusicRepository(private val context: Context) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.byteCount
     }
 
-    fun scan(treeUri: Uri): List<SongRef> {
+    private class FolderScan(val songs: List<SongRef>, val folderPaths: Map<String, String>)
+
+    private fun scan(treeUri: Uri): FolderScan {
         val root = DocumentFile.fromTreeUri(context, treeUri)
             ?: error("This music folder is no longer available. Choose it again in Settings.")
         if (!root.canRead()) error("SwipeTune no longer has permission to read this folder. Choose it again in Settings.")
         val result = mutableListOf<SongRef>()
-        val pending = ArrayDeque<Pair<DocumentFile, String>>()
-        pending.add(root to (root.name ?: "Music"))
+        val folderPaths = hashMapOf<String, String>()
+        val pending = ArrayDeque<Triple<DocumentFile, String, String>>()
+        val rootName = root.name ?: "Music"
+        pending.add(Triple(root, rootName, rootName))
         while (pending.isNotEmpty()) {
-            val (item, folderName) = pending.removeFirst()
+            val (item, folderName, walkedPath) = pending.removeFirst()
             item.listFiles().forEach { child ->
                 when {
-                    child.isDirectory -> pending.add(child to (child.name ?: folderName))
-                    child.isFile && child.isAudio() -> result += readSong(child, folderName)
+                    child.isDirectory -> pending.add(Triple(child, child.name ?: folderName, "$walkedPath/${child.name.orEmpty()}"))
+                    child.isFile && child.isAudio() -> {
+                        val song = readSong(child, folderName)
+                        result += song
+                        val documentId = runCatching { DocumentsContract.getDocumentId(child.uri) }.getOrNull()
+                        folderPaths[song.uri] = documentFolderPath(documentId, song.fileName, walkedPath)
+                    }
                 }
             }
         }
-        return result.distinctBy(SongRef::uri).sortedBy { it.title.lowercase() }
+        return FolderScan(result.distinctBy(SongRef::uri).sortedBy { it.title.lowercase() }, folderPaths)
     }
 
     suspend fun scanAndIndex(treeUri: Uri, previous: List<SongRef>): List<SongRef> {
         val started = System.currentTimeMillis()
         val old = previous.associateBy { it.uri }
-        val documents = scan(treeUri)
+        val scanned = scan(treeUri)
+        val documents = scanned.songs
         // Ask Android to resolve document aliases. Unknown aliases remain visible.
         val aliases = documents.mapNotNull { song ->
             val media = runCatching { MediaStore.getMediaUri(context, Uri.parse(song.uri)) }.getOrNull()
@@ -58,7 +68,7 @@ class MusicRepository(private val context: Context) {
             }
         }
         val folder = documents.filterNot { it.uri in redundant }.map { applyEdit(it, old) }
-        indexer.replaceSafRoot(treeUri.toString(), treeUri.lastPathSegment ?: "Music", folder, started)
+        indexer.replaceSafRoot(treeUri.toString(), treeUri.lastPathSegment ?: "Music", folder, started, scanned.folderPaths)
         return (folder + device).distinctBy { it.uri }.sortedBy { it.title.lowercase() }
     }
 

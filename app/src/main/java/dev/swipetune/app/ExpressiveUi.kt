@@ -2952,7 +2952,7 @@ private fun FullPlayerOverlay(
                     Column(Modifier.fillMaxSize()) {
                         if (pane == PlayerPane.QUEUE) {
                             val queue = remember(state.playbackQueue, state.songs) {
-                                val songsByUri = state.songs.associateBy(SongRef::uri)
+                                val songsByUri = state.songsByUri
                                 state.playbackQueue.mapIndexedNotNull { index, uri -> songsByUri[uri]?.let { index to it } }
                             }
                             if (queue.isEmpty()) {
