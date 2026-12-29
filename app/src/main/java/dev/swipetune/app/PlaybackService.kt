@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Metadata
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.metadata.id3.InternalFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.extractor.metadata.vorbis.VorbisComment
 import androidx.media3.session.LibraryResult
@@ -127,6 +128,8 @@ class PlaybackService : MediaLibraryService() {
                     when (val entry = metadata[index]) {
                         is TextInformationFrame -> if (entry.description.equals("REPLAYGAIN_TRACK_GAIN", true)) entry.value.parseGainDb() else null
                         is VorbisComment -> if (entry.key.equals("REPLAYGAIN_TRACK_GAIN", true)) entry.value.parseGainDb() else null
+                        // M4A/AAC files carry ReplayGain in iTunes freeform atoms (----:com.apple.iTunes:replaygain_track_gain).
+                        is InternalFrame -> if (entry.description.equals("REPLAYGAIN_TRACK_GAIN", true)) entry.text.parseGainDb() else null
                         else -> null
                     }
                 }.firstOrNull() ?: return

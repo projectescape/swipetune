@@ -35,6 +35,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -66,6 +68,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var observingDeviceLibrary = false
     private var mediaStoreRescanJob: Job? = null
     private var lastForegroundRefreshMs = 0L
+    private val scanLock = Mutex()
     private val sessionSaves = Channel<PersistedState>(Channel.CONFLATED)
     private val _deleteRequests = Channel<IntentSender>(Channel.BUFFERED)
     val deleteRequests = _deleteRequests.receiveAsFlow()
@@ -209,7 +212,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadFolder(uri: Uri) {
-        viewModelScope.launch {
+        // Wait for any scan in progress: two scans merging into the same state would race.
+        viewModelScope.launch { scanLock.withLock {
             _state.update { it.copy(isScanning = true, errorMessage = null, statusMessage = "Adding folder…") }
             runCatching {
                 val songs = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, _state.value.songs) }
@@ -224,12 +228,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(isScanning = false, statusMessage = null, errorMessage = error.message ?: "Could not scan folder")
                 }
             }
-        }
+        } }
     }
 
     fun scanDeviceLibrary(announce: Boolean = true) {
-        if (_state.value.isScanning) return
-        viewModelScope.launch {
+        if (_state.value.isScanning || scanLock.isLocked) return
+        viewModelScope.launch { scanLock.withLock {
             _state.update {
                 it.copy(
                     isScanning = true,
@@ -259,7 +263,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(isScanning = false, statusMessage = null, errorMessage = error.message ?: "Could not index device music")
                 }
             }
-        }
+        } }
     }
 
     fun onAppForeground() {
@@ -277,8 +281,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun startObservingDeviceLibrary() {
         if (observingDeviceLibrary) return
         val resolver = getApplication<Application>().contentResolver
+        // Audio only: watching MediaStore.Files re-indexed the library whenever any photo or download changed.
         resolver.registerContentObserver(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL), true, mediaStoreObserver)
-        resolver.registerContentObserver(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL), true, mediaStoreObserver)
         observingDeviceLibrary = true
     }
 
