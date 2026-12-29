@@ -25,11 +25,35 @@ class LyricsRepository(private val context: Context) {
 
     fun parse(text: String): List<LyricLine> = parseLrc(text)
 
+    /**
+     * Re-keys lyrics after saved song URIs were remapped to this device's files. Reads every
+     * source first so chains (a→b while b→c) can't overwrite a file that still has to move.
+     */
+    fun move(moves: Map<String, String>) {
+        val texts = moves.mapNotNull { (from, to) ->
+            directory.resolve("${key(from)}.lrc").takeIf { it.exists() }?.let { Triple(it, to, it.readText()) }
+        }
+        texts.forEach { (file, _, _) -> file.delete() }
+        texts.forEach { (_, to, text) ->
+            val target = directory.resolve("${key(to)}.lrc")
+            if (!target.exists()) target.writeText(text)
+        }
+    }
+
+    /** Lyrics files keyed by name, for portable backups. Names are opaque hashes of song URIs. */
+    fun exportAll(): Map<String, ByteArray> = directory.listFiles { file -> file.name.matches(LYRICS_FILE) }
+        .orEmpty().associate { it.name to it.readBytes() }
+
+    fun restoreAll(files: Map<String, ByteArray>) {
+        files.forEach { (name, bytes) -> if (name.matches(LYRICS_FILE)) directory.resolve(name).writeBytes(bytes) }
+    }
+
     private fun key(uri: String): String = MessageDigest.getInstance("SHA-256")
         .digest(uri.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
 
+private val LYRICS_FILE = Regex("[0-9a-f]{64}\\.lrc")
 private val TIMESTAMP = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
 private val ID_TAG = Regex("\\[([A-Za-z#]+):(.*)]")
 

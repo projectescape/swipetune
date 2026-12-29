@@ -292,7 +292,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun prepareReview(folderName: String?) {
         val current = _state.value.toPersisted()
-        val candidates = current.songs.filter { folderName == null || it.folderName == folderName }
+        val candidates = current.songs.filter { it.inReviewScope(folderName) }
         val sameScope = current.reviewFolderName == folderName
         if (sameScope) {
             val valid = candidates.mapTo(hashSetOf(), SongRef::uri)
@@ -315,7 +315,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun clearReviewDecision(song: SongRef) {
         val current = _state.value.toPersisted()
         val nextDecisions = current.decisions - song.uri
-        val belongsToScope = current.reviewFolderName == null || song.folderName == current.reviewFolderName
+        val belongsToScope = song.inReviewScope(current.reviewFolderName)
         val reviewed = current.swipeOrder.take(current.swipeCursor).filterNot { it == song.uri }
         val pending = current.swipeOrder.drop(current.swipeCursor).filterNot { it == song.uri }
         saveAndShow(
@@ -1015,10 +1015,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         saveSignal.trySend(Unit)
     }
 
-    private fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?, mediaStoreVersion: String?): PersistedState {
+    private suspend fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?, mediaStoreVersion: String?): PersistedState {
         val old = _state.value
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
-        return reconcileLibrary(old.toPersisted(), songs, folderUri, mediaStoreVersion)
+        val saved = old.toPersisted()
+        if (idsTrusted(saved, mediaStoreVersion)) return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
+        // Saved URIs are being re-matched to this device's files: lyrics and edits must follow them.
+        val moved = remapMapping(saved, songs).filter { (from, to) -> from != to }
+        val carried = if (moved.isEmpty()) songs else withContext(Dispatchers.IO) {
+            runCatching { lyricsRepository.move(moved) }
+                .onFailure { android.util.Log.w("SwipeTune", "Couldn't move lyrics after remap", it) }
+            carryEdits(saved.songs, songs, moved, repository::editStamp)
+        }
+        return reconcileLibrary(saved, carried, folderUri, mediaStoreVersion)
     }
 
     private fun playQueue(songs: List<SongRef>, start: SongRef, autoplay: Boolean) {

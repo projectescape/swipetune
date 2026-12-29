@@ -16,10 +16,9 @@ internal fun reconcileLibrary(
     folderUri: String?,
     mediaStoreVersion: String? = saved.mediaStoreVersion,
 ): PersistedState {
-    val old = if (saved.mediaStoreVersion != null && saved.mediaStoreVersion == mediaStoreVersion) saved
-        else remapToScan(saved, songs)
+    val old = if (idsTrusted(saved, mediaStoreVersion)) saved else remapToScan(saved, songs)
     val validUris = songs.mapTo(hashSetOf(), SongRef::uri)
-    val scopedSongs = songs.filter { old.reviewFolderName == null || it.folderName == old.reviewFolderName }
+    val scopedSongs = songs.filter { it.inReviewScope(old.reviewFolderName) }
     val scopedUris = scopedSongs.mapTo(hashSetOf(), SongRef::uri)
     val reviewedPrefix = old.swipeOrder.take(old.swipeCursor).filter(validUris::contains)
     val remaining = old.swipeOrder.drop(old.swipeCursor)
@@ -49,6 +48,25 @@ internal fun reconcileLibrary(
  *   files (same device, same database), in which case absent songs keep their data.
  */
 internal fun remapToScan(old: PersistedState, scanned: List<SongRef>): PersistedState {
+    val mapping = remapMapping(old, scanned)
+    fun map(uri: String) = mapping[uri]
+    return old.copy(
+        decisions = buildMap { old.decisions.forEach { (uri, decision) -> map(uri)?.let { put(it, decision) } } },
+        favorites = old.favorites.mapNotNullTo(linkedSetOf(), ::map),
+        playlists = old.playlists.map { playlist -> playlist.copy(songUris = playlist.songUris.mapNotNull(::map).distinct()) },
+        swipeOrder = old.swipeOrder.take(old.swipeCursor).mapNotNull(::map) +
+            old.swipeOrder.drop(old.swipeCursor).mapNotNull(::map),
+        swipeCursor = old.swipeOrder.take(old.swipeCursor).count { map(it) != null },
+        history = old.history.mapNotNull { entry -> map(entry.uri)?.let { entry.copy(uri = it) } },
+    )
+}
+
+/** Saved IDs can be used as-is only when they come from this exact MediaStore database. */
+internal fun idsTrusted(saved: PersistedState, mediaStoreVersion: String?) =
+    saved.mediaStoreVersion != null && saved.mediaStoreVersion == mediaStoreVersion
+
+/** Saved URI -> URI it now refers to, per the rules on [remapToScan]. Unlisted URIs are dropped. */
+internal fun remapMapping(old: PersistedState, scanned: List<SongRef>): Map<String, String> {
     val byUri = scanned.associateBy(SongRef::uri)
     val byFile = scanned.groupBy { it.fileName.lowercase() }
     val byTags = scanned.groupBy(::tagKey)
@@ -79,17 +97,25 @@ internal fun remapToScan(old: PersistedState, scanned: List<SongRef>): Persisted
         referenced.filter { it !in mapping && it !in targets && (it !in savedUris || it !in byUri) }
             .forEach { mapping[it] = it }
     }
+    return mapping
+}
 
-    fun map(uri: String) = mapping[uri]
-    return old.copy(
-        decisions = buildMap { old.decisions.forEach { (uri, decision) -> map(uri)?.let { put(it, decision) } } },
-        favorites = old.favorites.mapNotNullTo(linkedSetOf(), ::map),
-        playlists = old.playlists.map { playlist -> playlist.copy(songUris = playlist.songUris.mapNotNull(::map).distinct()) },
-        swipeOrder = old.swipeOrder.take(old.swipeCursor).mapNotNull(::map) +
-            old.swipeOrder.drop(old.swipeCursor).mapNotNull(::map),
-        swipeCursor = old.swipeOrder.take(old.swipeCursor).count { map(it) != null },
-        history = old.history.mapNotNull { entry -> map(entry.uri)?.let { entry.copy(uri = it) } },
-    )
+/**
+ * In-app edits are tied to one file version, so a remapped song would lose them. Move each
+ * edit to the song it now matches, re-stamped with that file's version ([stampOf]).
+ */
+internal fun carryEdits(
+    saved: List<SongRef>, scanned: List<SongRef>, moved: Map<String, String>, stampOf: (String) -> String?,
+): List<SongRef> {
+    val editedByTarget = saved.filter { it.edit != null && moved[it.uri].let { to -> to != null && to != it.uri } }
+        .associateBy { moved.getValue(it.uri) }
+    if (editedByTarget.isEmpty()) return scanned
+    return scanned.map { song ->
+        val prior = editedByTarget[song.uri]?.takeIf { song.edit == null } ?: return@map song
+        val stamp = stampOf(song.uri) ?: return@map song
+        song.copy(title = prior.title, artist = prior.artist, album = prior.album,
+            trackNumber = prior.trackNumber, discNumber = prior.discNumber, edit = prior.edit!!.copy(stamp = stamp))
+    }
 }
 
 private fun closeLength(a: SongRef, b: SongRef) =

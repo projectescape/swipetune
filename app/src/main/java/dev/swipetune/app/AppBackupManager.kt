@@ -35,6 +35,12 @@ class AppBackupManager(
                 zip.putNextEntry(ZipEntry("state.json"))
                 zip.write(state.toByteArray())
                 zip.closeEntry()
+                // Imported lyrics live only in app storage; without this they were lost on restore.
+                LyricsRepository(context).exportAll().forEach { (name, bytes) ->
+                    zip.putNextEntry(ZipEntry("lyrics/$name"))
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
             }
         } ?: error("Could not open the backup destination")
     }
@@ -47,6 +53,7 @@ class AppBackupManager(
     suspend fun restore(source: Uri): PersistedState {
         var manifestText: String? = null
         var stateText: String? = null
+        val lyrics = mutableMapOf<String, ByteArray>()
         context.contentResolver.openInputStream(source)?.use { input ->
             ZipInputStream(BufferedInputStream(input)).use { zip ->
                 var entry = zip.nextEntry
@@ -54,6 +61,7 @@ class AppBackupManager(
                     when (entry.name) {
                         "manifest.json" -> manifestText = zip.readBytes().toString(Charsets.UTF_8)
                         "state.json" -> stateText = zip.readBytes().toString(Charsets.UTF_8)
+                        else -> if (entry.name.startsWith("lyrics/")) lyrics[entry.name.removePrefix("lyrics/")] = zip.readBytes()
                     }
                     zip.closeEntry()
                     entry = zip.nextEntry
@@ -71,6 +79,8 @@ class AppBackupManager(
             repeat(eventsJson.length()) { index -> eventsJson.optJSONObject(index)?.toPlayEvent()?.let(::add) }
         }
         manifest.optJSONObject("playback")?.toPlaybackPreferences()?.let(PlaybackPreferencesStore(context)::save)
+        // Restored under the source device's keys; the post-restore scan re-keys them with the songs.
+        LyricsRepository(context).restoreAll(lyrics)
         database.withTransaction {
             database.libraryDao().clearPlayEvents()
             if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })

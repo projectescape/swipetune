@@ -36,10 +36,11 @@ class MusicRepository(private val context: Context) {
                 when {
                     child.isDirectory -> pending.add(Triple(child, child.name ?: folderName, "$walkedPath/${child.name.orEmpty()}"))
                     child.isFile && child.isAudio() -> {
-                        val song = readSong(child, folderName)
-                        result += song
                         val documentId = runCatching { DocumentsContract.getDocumentId(child.uri) }.getOrNull()
-                        folderPaths[song.uri] = documentFolderPath(documentId, song.fileName, walkedPath)
+                        val read = readSong(child, folderName)
+                        val song = read.copy(folderPath = documentFolderPath(documentId, read.fileName, walkedPath))
+                        result += song
+                        folderPaths[song.uri] = song.folderPath
                     }
                 }
             }
@@ -76,6 +77,8 @@ class MusicRepository(private val context: Context) {
         val old = previous.filter { it.edit != null }.associateBy { it.uri }
         return indexer.indexMediaStoreIfPermitted { applyEdit(it, old) }
     }
+
+    fun editStamp(uri: String): String? = context.fileVersion(uri)?.stamp
 
     private fun applyEdit(song: SongRef, old: Map<String, SongRef>): SongRef {
         val prior = old[song.uri]?.takeIf { it.edit != null } ?: return song

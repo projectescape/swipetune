@@ -16,7 +16,15 @@ data class SongRef(
     val edit: SongEdit? = null,
     /** The album's credited artist (ALBUMARTIST tag). Blank when the file doesn't carry one. */
     val albumArtist: String = "",
+    /** Folder relative to the storage root, e.g. "Music/Live". Blank when unknown (older saved state). */
+    val folderPath: String = "",
 )
+
+/** Groups folders by real location, so two different "Live" folders don't merge. */
+internal val SongRef.folderKey get() = folderPath.ifBlank { folderName }
+
+/** Review scopes saved before folder paths existed are folder names; keep honouring them. */
+internal fun SongRef.inReviewScope(scope: String?) = scope == null || folderKey == scope || folderName == scope
 
 /**
  * Identifies an album. Two albums with the same title by different album artists stay apart;

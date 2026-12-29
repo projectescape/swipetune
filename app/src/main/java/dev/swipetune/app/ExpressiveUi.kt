@@ -818,7 +818,7 @@ private fun rememberGroups(songs: List<SongRef>, view: LibraryView) = remember(s
         LibraryView.ALBUMS -> songs.groupBy { it.albumGroupKey }
         LibraryView.ARTISTS -> songs.groupBy(SongRef::artist)
         LibraryView.GENRES -> songs.groupBy(SongRef::genre)
-        LibraryView.FOLDERS -> songs.groupBy(SongRef::folderName)
+        LibraryView.FOLDERS -> songs.groupBy { it.folderKey }
         else -> emptyMap()
     }
 }
@@ -3378,10 +3378,10 @@ private fun ExpressiveSettings(
                         }
                     }
                     if (page == SettingsSection.REVIEW) item {
-                        val reviewFolders = remember(state.songs) { state.songs.map(SongRef::folderName).distinct().sorted() }
+                        val reviewFolders = remember(state.songs) { state.songs.map { it.folderKey }.distinct().sorted() }
                         val reviewCandidates = remember(state.songs, state.decisions, reviewScope) {
                             if (reviewScope == null) remaining else state.songs.count { song ->
-                                song.uri !in state.decisions && song.folderName == reviewScope
+                                song.uri !in state.decisions && song.inReviewScope(reviewScope)
                             }
                         }
                         SettingsPanel("Choose your music") {

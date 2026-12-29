@@ -6,4 +6,5 @@
     <include domain="sharedpref" path="." />
     <!-- Library state lives in the database. Pre-Room JSON state only exists until its one-time import. -->
     <include domain="file" path="swipetune-state.json" />
+        <include domain="file" path="lyrics/" />
 </full-backup-content>

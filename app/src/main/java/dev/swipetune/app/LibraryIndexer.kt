@@ -51,7 +51,7 @@ class LibraryIndexer(
         val tracks = songs.map { song ->
             val detail = enrichedByUri[song.uri]
             song.toEntity(source, scanStartedMs).copy(
-                folderPath = detail?.folderPath ?: folderPaths[song.uri] ?: song.folderName,
+                folderPath = detail?.folderPath ?: folderPaths[song.uri] ?: song.folderKey,
                 sizeBytes = detail?.sizeBytes ?: 0,
                 dateModifiedMs = detail?.dateModifiedMs ?: 0,
                 mediaStoreId = detail?.mediaStoreId,
@@ -145,6 +145,7 @@ class LibraryIndexer(
                         genre = genreIndex.takeIf { it >= 0 }?.let(cursor::getString)?.trim()
                             ?.takeIf { it.isNotEmpty() && it != "<unknown>" } ?: "Uncategorized",
                         folderName = path.substringAfterLast('/').ifBlank { "Music" },
+                        folderPath = path,
                         durationMs = cursor.getLong(durationIndex),
                         trackNumber = trackNumber,
                         discNumber = discNumber,
