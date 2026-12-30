@@ -2,6 +2,7 @@ package dev.swipetune.app
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -80,7 +81,8 @@ import kotlinx.coroutines.withContext
 class SpotifyCallbackActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        intent.data?.takeIf { it.scheme == "dev.swipetune.app" && it.host == "spotify" && it.path == "/callback" }
+        val redirect = Uri.parse(SPOTIFY_REDIRECT)
+        intent.data?.takeIf { it.scheme == redirect.scheme && it.host == redirect.host && it.path == redirect.path }
             ?.let { startActivity(Intent(this, SpotifyActivity::class.java).setData(it)) }
         finish()
     }
