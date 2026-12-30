@@ -15,8 +15,9 @@ class AppBackupManager(
     private val context: Context,
     private val database: SwipeTuneDatabase = SwipeTuneDatabase.get(context),
 ) {
+    /** Same state.json shape as 0.7 and earlier, so older backups and versions stay compatible. */
     suspend fun export(destination: Uri) {
-        val state = SessionStore(context).exportJson()
+        val state = encodePersistedState(SessionStore(context, database).load())
         val preferences = PlaybackPreferencesStore(context).load()
         val events = database.libraryDao().playEventsOnce()
         val manifest = JSONObject()
@@ -38,7 +39,13 @@ class AppBackupManager(
         } ?: error("Could not open the backup destination")
     }
 
-    suspend fun restore(source: Uri): PersistedState {
+    /**
+     * Validates a backup in full, then restores its library state (through [saveState], called
+     * inside the same transaction), play history and playback settings. The restored state is not
+     * trusted yet: the caller rescans, and the scan remaps its URIs to this device's files (see
+     * remapToScan) before anything can be deleted.
+     */
+    suspend fun restore(source: Uri, saveState: suspend (PersistedState) -> Unit): PersistedState {
         var manifestText: String? = null
         var stateText: String? = null
         context.contentResolver.openInputStream(source)?.use { input ->
@@ -58,14 +65,15 @@ class AppBackupManager(
         require(manifest.optString("format") == FORMAT) { "This is not a SwipeTune backup" }
         require(manifest.optInt("version") <= VERSION) { "This backup was created by a newer SwipeTune version" }
         val stateJson = stateText ?: error("Backup state is missing")
-        JSONObject(stateJson)
+        // Validate fully before replacing anything: an unrelated or truncated file must not wipe the library.
+        val restored = parsePersistedState(stateJson, strict = true)
         val eventsJson = manifest.optJSONArray("events") ?: JSONArray()
         val events = buildList {
             repeat(eventsJson.length()) { index -> eventsJson.optJSONObject(index)?.toPlayEvent()?.let(::add) }
         }
-        val restored = SessionStore(context).importJson(stateJson)
         manifest.optJSONObject("playback")?.toPlaybackPreferences()?.let(PlaybackPreferencesStore(context)::save)
         database.withTransaction {
+            saveState(restored)
             database.libraryDao().clearPlayEvents()
             if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
             // Restored events use the backup's IDs, like the restored state. The next scan matches both.
@@ -119,7 +127,7 @@ class AppBackupManager(
         )
     }
 
-    private companion object {
+    internal companion object {
         const val FORMAT = "dev.swipetune.backup"
         const val VERSION = 1
     }

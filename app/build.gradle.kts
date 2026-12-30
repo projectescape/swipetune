@@ -135,6 +135,11 @@ dependencies {
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.room:room-testing:2.8.5")
+    constraints {
+        // room-testing reads schemas with serialization 1.8; test APKs must use the app's versions.
+        implementation("org.jetbrains.kotlinx:kotlinx-serialization-core:1.8.1")
+    }
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
@@ -144,6 +149,9 @@ ksp {
     // Exported schemas are the baseline for writing and testing future migrations.
     arg("room.schemaLocation", "$projectDir/schemas")
 }
+
+// MigrationTestHelper reads the exported schemas from the test APK's assets.
+android.sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
 
 
 val nativeAudioDir = layout.buildDirectory.dir("generated/audio/jni")

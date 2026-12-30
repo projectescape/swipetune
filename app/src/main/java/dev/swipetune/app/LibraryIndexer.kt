@@ -9,28 +9,56 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.room.withTransaction
 
+/**
+ * Index writes held back until [commit]. The tracks table also holds the saved library's song
+ * details, which the next scan compares files against before moving a rejection or other user
+ * data. Writing a new scan's details first would let a different file at a reused URI vouch for
+ * itself if the app stopped before the merged state was saved, so scans commit only after that.
+ */
+class PendingIndex internal constructor(private val writes: List<suspend () -> Unit>) {
+    suspend fun commit() = writes.forEach { it() }
+
+    operator fun plus(other: PendingIndex) = PendingIndex(writes + other.writes)
+}
+
 class LibraryIndexer(
     private val context: Context,
     private val database: SwipeTuneDatabase = SwipeTuneDatabase.get(context),
 ) {
-    suspend fun replaceSafRoot(rootUri: String, displayName: String, songs: List<SongRef>, scanStartedMs: Long) {
-        index("saf:$rootUri", songs, scanStartedMs)
+    suspend fun replaceSafRoot(
+        rootUri: String,
+        displayName: String,
+        songs: List<SongRef>,
+        scanStartedMs: Long,
+        folderPaths: Map<String, String> = emptyMap(),
+    ) = prepareSafRoot(rootUri, displayName, songs, scanStartedMs, folderPaths).commit()
+
+    fun prepareSafRoot(
+        rootUri: String,
+        displayName: String,
+        songs: List<SongRef>,
+        scanStartedMs: Long,
+        folderPaths: Map<String, String> = emptyMap(),
+    ) = PendingIndex(listOf {
+        index("saf:$rootUri", songs, scanStartedMs, folderPaths = folderPaths)
         database.libraryDao().putRoot(
             ScanRootEntity(rootUri, displayName, "saf", lastScanMs = System.currentTimeMillis()),
         )
-    }
+    })
 
-    suspend fun indexMediaStoreIfPermitted(transform: (SongRef) -> SongRef? = { it }): List<SongRef> {
-        if (!hasMediaPermission()) return emptyList()
+    /** Reads MediaStore now; the returned index is written by [PendingIndex.commit]. */
+    fun scanMediaStoreIfPermitted(transform: (SongRef) -> SongRef? = { it }): Pair<List<SongRef>, PendingIndex> {
+        if (!hasMediaPermission()) return emptyList<SongRef>() to PendingIndex(emptyList())
         val started = System.currentTimeMillis()
         val songs = queryMediaStore(started).mapNotNull { row ->
             transform(row.song)?.let { row.copy(song = it) }
         }
-        index(MEDIA_STORE_SOURCE, songs.map(IndexedTrack::song), started, songs)
-        database.libraryDao().putRoot(
-            ScanRootEntity(MEDIA_STORE_ROOT, "Device audio", "media_store", lastScanMs = System.currentTimeMillis()),
-        )
-        return songs.map(IndexedTrack::song)
+        return songs.map(IndexedTrack::song) to PendingIndex(listOf {
+            index(MEDIA_STORE_SOURCE, songs.map(IndexedTrack::song), started, songs)
+            database.libraryDao().putRoot(
+                ScanRootEntity(MEDIA_STORE_ROOT, "Device audio", "media_store", lastScanMs = System.currentTimeMillis()),
+            )
+        })
     }
 
     private suspend fun index(
@@ -38,13 +66,14 @@ class LibraryIndexer(
         songs: List<SongRef>,
         scanStartedMs: Long,
         enriched: List<IndexedTrack> = emptyList(),
+        folderPaths: Map<String, String> = emptyMap(),
     ) {
         val enrichedByUri = enriched.associateBy { it.song.uri }
         val albumArtists = songs.associate { it.albumGroupKey to it.albumArtist }
         val tracks = songs.map { song ->
             val detail = enrichedByUri[song.uri]
             song.toEntity(source, scanStartedMs).copy(
-                folderPath = detail?.folderPath ?: song.folderName,
+                folderPath = detail?.folderPath ?: folderPaths[song.uri] ?: song.folderName,
                 sizeBytes = detail?.sizeBytes ?: 0,
                 dateModifiedMs = detail?.dateModifiedMs ?: 0,
                 mediaStoreId = detail?.mediaStoreId,
@@ -186,12 +215,30 @@ class LibraryIndexer(
 internal data class IndexChanges(val changed: List<TrackEntity>, val missing: List<String>)
 
 internal fun indexChanges(previous: List<TrackEntity>, incoming: List<TrackEntity>): IndexChanges {
+    // An empty scan means the source is unavailable, not that every file was deleted (see
+    // scanLooksUnavailable). Room is the library's only copy, so it must not be emptied.
+    if (incoming.isEmpty()) return IndexChanges(emptyList(), emptyList())
     val remaining = previous.associateByTo(hashMapOf(), TrackEntity::uri)
     val changed = incoming.filter { track ->
         val old = remaining.remove(track.uri)
         old == null || old.copy(lastIndexedMs = track.lastIndexedMs) != track
     }
     return IndexChanges(changed, remaining.keys.toList())
+}
+
+/**
+ * Folder of a file picked through the system folder picker, unique on the device so two
+ * folders with the same name stay apart. Path-style document IDs ("primary:Music/Rock/a.mp3")
+ * give the real location, matching MediaStore's RELATIVE_PATH for internal storage. Opaque IDs
+ * ("msf:42") fall back to the path walked from the picked folder.
+ */
+internal fun documentFolderPath(documentId: String?, fileName: String, walkedPath: String): String {
+    val id = documentId ?: return walkedPath
+    val volume = id.substringBefore(':', missingDelimiterValue = "")
+    val path = id.substringAfter(':', missingDelimiterValue = "")
+    if (volume.isEmpty() || !(path == fileName || path.endsWith("/$fileName"))) return walkedPath
+    val folder = path.substringBeforeLast('/', missingDelimiterValue = "").trim('/')
+    return if (volume == "primary") folder else "$volume:$folder"
 }
 
 // Split only on unambiguous credit separators. Commas and "&" are part of many real names

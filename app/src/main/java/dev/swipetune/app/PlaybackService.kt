@@ -272,25 +272,26 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = asyncResult {
-            val all = when {
-                parentId == ROOT -> rootFolders()
-                parentId == SONGS -> libraryDao.tracks().map(::playable)
-                parentId == ALBUMS -> libraryDao.albumsOnce().map {
+            // Page in SQL: a large library never loads more than one page per request.
+            val limit = pageSize.coerceAtLeast(1)
+            val offset = (page.toLong() * limit).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+            val items = when {
+                parentId == ROOT -> rootFolders().drop(offset).take(limit)
+                parentId == SONGS -> libraryDao.tracks(limit, offset).map(::playable)
+                parentId == ALBUMS -> libraryDao.albums(limit, offset).map {
                     // Same-titled albums by different artists are only told apart by their credit.
                     folder("album:${it.albumKey}", it.title, MediaMetadata.MEDIA_TYPE_ALBUM, artist = it.artist)
                 }
-                parentId == ARTISTS -> libraryDao.artistsOnce().map { folder("artist:${it.artist}", it.artist, MediaMetadata.MEDIA_TYPE_ARTIST) }
-                parentId == GENRES -> libraryDao.genresOnce().map { folder("genre:${it.genre}", it.genre, MediaMetadata.MEDIA_TYPE_GENRE) }
-                parentId == FOLDERS -> libraryDao.foldersOnce().map { folder("folder:${it.folderPath}", it.folderName, MediaMetadata.MEDIA_TYPE_FOLDER_MIXED) }
-                parentId.startsWith("album:") -> libraryDao.albumTracks(parentId.removePrefix("album:")).map(::playable)
-                parentId.startsWith("artist:") -> libraryDao.artistTracks(parentId.removePrefix("artist:")).map(::playable)
-                parentId.startsWith("genre:") -> libraryDao.genreTracks(parentId.removePrefix("genre:")).map(::playable)
-                parentId.startsWith("folder:") -> libraryDao.folderTracks(parentId.removePrefix("folder:")).map(::playable)
+                parentId == ARTISTS -> libraryDao.artists(limit, offset).map { folder("artist:${it.artist}", it.artist, MediaMetadata.MEDIA_TYPE_ARTIST) }
+                parentId == GENRES -> libraryDao.genres(limit, offset).map { folder("genre:${it.genre}", it.genre, MediaMetadata.MEDIA_TYPE_GENRE) }
+                parentId == FOLDERS -> libraryDao.folders(limit, offset).map { folder("folder:${it.folderPath}", it.folderName, MediaMetadata.MEDIA_TYPE_FOLDER_MIXED) }
+                parentId.startsWith("album:") -> libraryDao.albumTracks(parentId.removePrefix("album:"), limit, offset).map(::playable)
+                parentId.startsWith("artist:") -> libraryDao.artistTracks(parentId.removePrefix("artist:"), limit, offset).map(::playable)
+                parentId.startsWith("genre:") -> libraryDao.genreTracks(parentId.removePrefix("genre:"), limit, offset).map(::playable)
+                parentId.startsWith("folder:") -> libraryDao.folderTracks(parentId.removePrefix("folder:"), limit, offset).map(::playable)
                 else -> emptyList()
             }
-            val from = (page * pageSize).coerceAtMost(all.size)
-            val to = (from + pageSize).coerceAtMost(all.size)
-            LibraryResult.ofItemList(all.subList(from, to), params)
+            LibraryResult.ofItemList(items, params)
         }
 
         override fun onGetItem(
@@ -311,7 +312,7 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<Void>> {
             serviceScope.launch {
-                val count = libraryDao.searchTracks(query).size
+                val count = runCatching { libraryDao.searchCount(query) }.getOrDefault(0)
                 session.notifySearchResultChanged(browser, query, count, params)
             }
             return completed(LibraryResult.ofVoid(params))
@@ -325,10 +326,9 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = asyncResult {
-            val all = libraryDao.searchTracks(query).map(::playable)
-            val from = (page * pageSize).coerceAtMost(all.size)
-            val to = (from + pageSize).coerceAtMost(all.size)
-            LibraryResult.ofItemList(all.subList(from, to), params)
+            val limit = pageSize.coerceAtLeast(1)
+            val offset = (page.toLong() * limit).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+            LibraryResult.ofItemList(libraryDao.searchTracks(query, limit, offset).map(::playable), params)
         }
 
         private fun rootFolders(): List<MediaItem> = listOf(
@@ -407,17 +407,18 @@ class PlaybackService : MediaLibraryService() {
         accumulateHistoryTime()
         val listened = historyListenedMs
         if (listened >= 10_000 || completed) {
+            val event = PlayEventEntity(
+                trackUri = uri,
+                startedAtMs = historyStartedAtMs,
+                listenedMs = listened,
+                completed = completed,
+                skipped = !completed && listened in 1..29_999,
+                source = "local",
+            )
             serviceScope.launch {
-                libraryDao.addPlayEvent(
-                    PlayEventEntity(
-                        trackUri = uri,
-                        startedAtMs = historyStartedAtMs,
-                        listenedMs = listened,
-                        completed = completed,
-                        skipped = !completed && listened in 1..29_999,
-                        source = "local",
-                    ),
-                )
+                // A database that can't open (e.g. a failed migration) must not take playback down.
+                runCatching { libraryDao.addPlayEvent(event) }
+                    .onFailure { android.util.Log.e("SwipeTune", "Couldn't record a play", it) }
             }
         }
         historyTrackUri = null

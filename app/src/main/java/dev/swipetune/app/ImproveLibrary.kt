@@ -87,7 +87,7 @@ internal fun ImproveLibrary(state: AppUiState, vm: MusicViewModel) {
                         ImprovePage.PAIRS -> pages.SaveableStateProvider("pairs") { Comparisons(ui, songs, state, vm) }
                         ImprovePage.BATCH -> BatchChanges(ui, tools)
                         ImprovePage.DETAILS -> {
-                            val song = state.songs.firstOrNull { it.uri == ui.uri }
+                            val song = state.song(ui.uri)
                             if (song != null) SongEditor(song, state, vm, ui)
                             else Text("This song is no longer available.", Modifier.padding(20.dp))
                         }

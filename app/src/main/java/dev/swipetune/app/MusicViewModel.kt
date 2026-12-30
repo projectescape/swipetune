@@ -22,6 +22,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -69,7 +70,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var mediaStoreRescanJob: Job? = null
     private var lastForegroundRefreshMs = 0L
     private val scanLock = Mutex()
-    private val sessionSaves = Channel<PersistedState>(Channel.CONFLATED)
+    // Saves are written by one coroutine, newest snapshot wins. [persisted] is what Room holds,
+    // so a failed write is retried as part of the next one instead of being lost.
+    private val saveSignal = Channel<Unit>(Channel.CONFLATED)
+    private val saveLock = Mutex()
+    @Volatile private var persisted = PersistedState()
+    @Volatile private var pendingSave: PersistedState? = null
+    // The library couldn't be read. Writing a partial view could overwrite the real data.
+    @Volatile private var savesDisabled = false
     private val _deleteRequests = Channel<IntentSender>(Channel.BUFFERED)
     val deleteRequests = _deleteRequests.receiveAsFlow()
     private var pendingDeletion: PendingDeletion? = null
@@ -100,7 +108,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 val uri = mediaItem?.mediaId?.takeIf(String::isNotBlank) ?: return
-                val song = _state.value.songs.firstOrNull { it.uri == uri } ?: return
+                val song = _state.value.song(uri) ?: return
                 showCurrentSong(song)
                 val index = player?.currentMediaItemIndex ?: return
                 _state.update { it.copy(queueIndex = index + queueOffset) }
@@ -127,14 +135,29 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         restored = viewModelScope.launch {
-            val initial = withContext(Dispatchers.IO) {
-                store.load().toUiState().copy(
-                    playbackPreferences = playbackPreferencesStore.load(),
-                    recoveryNotice = store.recoveryNotice,
-                )
+            val (loaded, failure) = withContext(Dispatchers.IO) {
+                try {
+                    store.load() to null
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    android.util.Log.e("SwipeTune", "Couldn't load the library", error)
+                    // Show the pre-upgrade copy if there is one, but never write over Room.
+                    (store.legacySnapshot() ?: PersistedState()) to error
+                }
             }
-            _state.value = initial
-            startSessionObservers(initial.toPersisted())
+            savesDisabled = failure != null
+            // Anything "saved" before loading was based on an empty library.
+            pendingSave = null
+            persisted = loaded
+            _state.value = loaded.toUiState().copy(
+                playbackPreferences = withContext(Dispatchers.IO) { playbackPreferencesStore.load() },
+                errorMessage = if (failure != null) {
+                    "Couldn’t open your saved library, so changes won’t be saved until SwipeTune restarts. Nothing was deleted."
+                } else null,
+                recoveryNotice = store.recoveryNotice,
+            )
+            startSessionObservers()
         }
         val token = SessionToken(application, ComponentName(application, PlaybackService::class.java))
         controllerFuture = MediaController.Builder(application, token).buildAsync()
@@ -165,43 +188,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun startSessionObservers(initial: PersistedState) {
-        viewModelScope.launch(Dispatchers.IO) {
-            // Migrate first: decisions reference migrated tracks through a foreign key.
-            try {
-                LegacyStateMigrator(database).migrate(initial)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                reportSaveFailure("Couldn’t prepare the music library database", error)
-            }
-            var savedDecisions = initial.decisions
-            for (persisted in sessionSaves) {
-                // A failed write must never take the whole app down or stop later saves.
-                try {
-                    store.save(persisted)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    reportSaveFailure("Couldn’t save your changes", error)
-                    continue
-                }
-                if (persisted.decisions != savedDecisions) {
-                    try {
-                        storeDecisions(savedDecisions, persisted.decisions)
-                        savedDecisions = persisted.decisions
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        reportSaveFailure("Couldn’t update review decisions", error)
-                    }
-                }
-            }
-        }
+    private fun startSessionObservers() {
         viewModelScope.launch {
-            database.libraryDao().observeRecent().collect { history ->
-                _state.update { it.copy(recentHistory = history) }
-            }
+            for (signal in saveSignal) flushSaves()
+        }
+        // Room couldn't open: touching it again (even to observe) fails the same way, on the main thread.
+        if (savesDisabled) return
+        viewModelScope.launch {
+            database.libraryDao().observeRecent()
+                .catch { error -> android.util.Log.e("SwipeTune", "Couldn't read listening history", error) }
+                .collect { history -> _state.update { it.copy(recentHistory = history) } }
         }
     }
 
@@ -216,10 +212,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { scanLock.withLock {
             _state.update { it.copy(isScanning = true, errorMessage = null, statusMessage = "Adding folder…") }
             runCatching {
-                val songs = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, _state.value.songs) }
-                mergeScannedLibrary(songs, uri.toString(), repository.mediaStoreVersion())
-            }.onSuccess { persisted ->
+                val scan = withContext(Dispatchers.IO) { repository.scanAndIndex(uri, _state.value.songs) }
+                mergeScannedLibrary(scan.songs, uri.toString(), repository.mediaStoreVersion()) to scan
+            }.onSuccess { (persisted, scan) ->
                 saveAndShow(persisted)
+                indexAfterSave(scan)
                 _state.update {
                     it.copy(isScanning = false, statusMessage = "Library updated · ${persisted.songs.size} songs")
                 }
@@ -242,16 +239,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             runCatching {
-                val songs = withContext(Dispatchers.IO) {
+                val scan = withContext(Dispatchers.IO) {
                     _state.value.folderUri?.let { repository.scanAndIndex(Uri.parse(it), _state.value.songs) } ?: repository.scanDevice(_state.value.songs)
                 }
                 repository.resetArtworkMisses()
                 val current = _state.value
                 val version = repository.mediaStoreVersion()
-                if (songs == current.songs && version == current.mediaStoreVersion) null
-                else mergeScannedLibrary(songs, current.folderUri, version)
-            }.onSuccess { persisted ->
+                val songs = scan.songs
+                (if (songs == current.songs && version == current.mediaStoreVersion) null
+                else mergeScannedLibrary(songs, current.folderUri, version)) to scan
+            }.onSuccess { (persisted, scan) ->
                 if (persisted != null) saveAndShow(persisted)
+                indexAfterSave(scan)
                 _state.update {
                     it.copy(
                         isScanning = false,
@@ -392,7 +391,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val player = player ?: return
         val snapshot = _state.value
         normalPlayback = NormalPlaybackSnapshot(
-            items = if (isBuildingQueue) snapshot.playbackQueue.mapNotNull(snapshot.songs.associateBy(SongRef::uri)::get).map(::mediaItem)
+            items = if (isBuildingQueue) snapshot.playbackQueue.mapNotNull(snapshot::song).map(::mediaItem)
                 else List(player.mediaItemCount, player::getMediaItemAt),
             index = snapshot.queueIndex.coerceAtLeast(0),
             positionMs = player.currentPosition.coerceAtLeast(0),
@@ -427,7 +426,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         player.playWhenReady = snapshot.playWhenReady
         syncQueueFromPlayer()
         restoredItems.getOrNull(restoredIndex)?.mediaId?.let { uri ->
-            _state.value.songs.firstOrNull { it.uri == uri }?.let(::showCurrentSong)
+            _state.value.song(uri)?.let(::showCurrentSong)
         }
     }
 
@@ -644,12 +643,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _state.update { it.copy(statusMessage = "Saved in SwipeTune") }
-        viewModelScope.launch(Dispatchers.IO) {
-            changes.values.forEach { song ->
-                database.libraryDao().updateSong(song.uri, song.title, song.title.lowercase(), song.artist, song.album,
-                    song.albumGroupKey, song.trackNumber, song.discNumber)
-            }
-        }
     }
 
     fun toggleFavorite(song: SongRef) {
@@ -807,7 +800,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun exportBackup(uri: Uri) {
         viewModelScope.launch {
             _state.update { it.copy(statusMessage = "Creating backup…", errorMessage = null) }
-            runCatching { withContext(Dispatchers.IO) { backupManager.export(uri) } }
+            runCatching {
+                // The backup is produced from Room, so it must include the latest change.
+                check(flushSaves()) { "Couldn’t save your latest changes, so no backup was created." }
+                withContext(Dispatchers.IO) { backupManager.export(uri) }
+            }
                 .onSuccess { _state.update { it.copy(statusMessage = "Backup saved") } }
                 .onFailure { error -> _state.update { it.copy(statusMessage = null, errorMessage = error.message ?: "Could not create backup") } }
         }
@@ -816,7 +813,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun importBackup(uri: Uri) {
         viewModelScope.launch {
             _state.update { it.copy(statusMessage = "Checking backup…", errorMessage = null) }
-            runCatching { withContext(Dispatchers.IO) { backupManager.restore(uri) } }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    saveLock.withLock {
+                        check(writePendingLocked()) { "Couldn’t save your latest changes, so the backup wasn’t restored." }
+                        // The library state and its play history are replaced in one transaction, so
+                        // the play-history marker always describes the state that is stored with it.
+                        backupManager.restore(uri) { restored -> store.write(persisted, restored) }
+                            .also { persisted = it }
+                    }
+                }
+            }
                 .onSuccess { restored ->
                     saveAndShow(restored)
                     _state.update {
@@ -970,21 +977,45 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissRecoveryNotice() = _state.update { it.copy(recoveryNotice = null) }
 
-    /** Writes only what changed, so each swipe is O(1) and earlier decision times are preserved. */
-    private suspend fun storeDecisions(before: Map<String, ReviewDecision>, after: Map<String, ReviewDecision>) {
-        val delta = decisionChanges(before, after)
-        if (delta.removed.isEmpty() && delta.upserted.isEmpty()) return
-        val dao = database.libraryDao()
-        database.withTransaction {
-            delta.removed.chunked(SQL_BATCH).forEach { dao.deleteReviewDecisions(it) }
-            val now = System.currentTimeMillis()
-            delta.upserted.keys.chunked(SQL_BATCH).forEach { chunk ->
-                // review_decisions has a foreign key to tracks. Songs are indexed before they can be
-                // reviewed, so this only skips stale entries; the JSON state stays the source of truth.
-                val indexed = dao.existingTrackUris(chunk).toHashSet()
-                val rows = chunk.filter(indexed::contains).map { ReviewDecisionEntity(it, delta.upserted.getValue(it).name, now) }
-                if (rows.isNotEmpty()) dao.putReviewDecisions(rows)
-            }
+    /**
+     * Writes the newest snapshot to Room as a targeted diff (a swipe is a few rows, not the library).
+     * Returns false when it couldn't; failures are shown, never thrown.
+     */
+    private suspend fun flushSaves(): Boolean = withContext(Dispatchers.IO) {
+        saveLock.withLock { writePendingLocked() }
+    }
+
+    /** The body of [flushSaves], for callers already holding [saveLock]. */
+    private suspend fun writePendingLocked(): Boolean {
+        val target = pendingSave ?: return !savesDisabled
+        if (savesDisabled) return false
+        if (target === persisted) return true
+        return try {
+            store.write(persisted, target)
+            persisted = target
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // A failed write must never take the whole app down or stop later saves.
+            reportSaveFailure("Couldn’t save your changes", error)
+            false
+        }
+    }
+
+    /**
+     * Writes a scan's file details only once the merged library state is in Room: until then the
+     * tracks table holds the details the next merge checks files against (see [PendingIndex]).
+     */
+    private suspend fun indexAfterSave(scan: MusicRepository.LibraryScan) {
+        if (!flushSaves()) return
+        try {
+            withContext(Dispatchers.IO) { scan.index.commit() }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // Only browsing details (Android Auto, folders) are stale; the next scan writes them again.
+            android.util.Log.e("SwipeTune", "Couldn't index the library", error)
         }
     }
 
@@ -1017,7 +1048,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             lyrics = playback.lyrics,
             selectedSongUris = playback.selectedSongUris,
         )
-        sessionSaves.trySend(persisted)
+        pendingSave = persisted
+        saveSignal.trySend(Unit)
     }
 
     private suspend fun mergeScannedLibrary(songs: List<SongRef>, folderUri: String?, mediaStoreVersion: String?): PersistedState {
@@ -1025,7 +1057,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
         val saved = old.toPersisted()
         // Move listening history first: if this fails the state isn't saved, so the match runs again.
-        if (!idsTrusted(saved, mediaStoreVersion)) moveListeningHistory(remapMapping(saved, songs), mediaStoreVersion)
+        // Not while Room is unreadable: the merged state won't be saved either.
+        if (!savesDisabled && !idsTrusted(saved, mediaStoreVersion)) moveListeningHistory(remapMapping(saved, songs), mediaStoreVersion)
         return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
     }
 
@@ -1155,7 +1188,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (index !in 0 until player.mediaItemCount) return
         _positionMs.value = 0
         val uri = player.getMediaItemAt(index).mediaId
-        val song = _state.value.songs.firstOrNull { it.uri == uri } ?: return
+        val song = _state.value.song(uri) ?: return
         _state.update {
             it.copy(
                 nowPlayingUri = song.uri,
@@ -1208,7 +1241,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         syncQueueFromPlayer()
         if (reviewModeActive) enterReviewMode()
         val currentUri = controller.currentMediaItem?.mediaId?.takeIf(String::isNotBlank)
-        currentUri?.let { uri -> _state.value.songs.firstOrNull { it.uri == uri }?.let(::showCurrentSong) }
+        currentUri?.let { uri -> _state.value.song(uri)?.let(::showCurrentSong) }
         _state.update {
             it.copy(
                 isPlaying = controller.isPlaying,
@@ -1256,7 +1289,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
-private const val SQL_BATCH = 900
 private const val QUEUE_START_WINDOW = 32
 private const val QUEUE_CHUNK_SIZE = 128
 private const val FOREGROUND_REFRESH_COOLDOWN_MS = 60_000L
