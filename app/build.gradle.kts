@@ -130,6 +130,8 @@ dependencies {
 
 ksp {
     arg("room.generateKotlin", "true")
+    // Exported schemas are the baseline for writing and testing future migrations.
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 

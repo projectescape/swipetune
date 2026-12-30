@@ -284,7 +284,7 @@ interface LibraryDao {
         PlaylistEntity::class, PlaylistItemEntity::class, PlayEventEntity::class, AppMarkerEntity::class,
     ],
     version = 1,
-    exportSchema = false,
+    exportSchema = true,
 )
 abstract class SwipeTuneDatabase : RoomDatabase() {
     abstract fun libraryDao(): LibraryDao

@@ -75,7 +75,10 @@ internal class SpotifyApi(private val credentials: ServiceCredentials) : Spotify
         val url = if (path.startsWith("https://")) path else "https://api.spotify.com/v1/$path"
         require(URI(url).host == "api.spotify.com") { "Unexpected Spotify pagination URL" }
         try { requestRaw(url, method, body?.toString(), accessToken()) }
-        catch (error: ExpiredToken) { requestRaw(url, method, body?.toString(), accessToken(force = true)) }
+        catch (error: ExpiredToken) {
+            try { requestRaw(url, method, body?.toString(), accessToken(force = true)) }
+            catch (_: ExpiredToken) { throw SpotifyFailure("Spotify didn’t accept this login. Disconnect and connect again.") }
+        }
     }
 
     private class ExpiredToken : Exception()
