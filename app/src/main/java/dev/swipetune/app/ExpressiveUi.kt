@@ -828,7 +828,7 @@ private fun rememberGroups(songs: List<SongRef>, view: LibraryView) = remember(s
         LibraryView.ALBUMS -> songs.groupBy { it.albumGroupKey }
         LibraryView.ARTISTS -> songs.groupBy(SongRef::artist)
         LibraryView.GENRES -> songs.groupBy(SongRef::genre)
-        LibraryView.FOLDERS -> songs.groupBy(SongRef::folderName)
+        LibraryView.FOLDERS -> songs.groupBy { it.folderKey }
         else -> emptyMap()
     }
 }
@@ -3211,7 +3211,7 @@ private fun ReviewFolderPicker(folders: List<String>, scope: String?, choose: (S
     var open by remember { mutableStateOf(false) }
     OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Icon(Icons.Default.Folder, null)
-        Text(scope ?: "All music", Modifier.weight(1f).padding(horizontal = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(reviewScopeLabel(scope) ?: "All music", Modifier.weight(1f).padding(horizontal = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(Icons.Default.ExpandMore, null)
     }
     if (open) {
@@ -3224,8 +3224,8 @@ private fun ReviewFolderPicker(folders: List<String>, scope: String?, choose: (S
                         item { DropdownMenuItem(text = { Text("All music") }, onClick = { choose(null); open = false },
                                 trailingIcon = { if (scope == null) Icon(Icons.Default.Check, "Selected") }) }
                         items(matches) { folder ->
-                            DropdownMenuItem(text = { Text(folder) }, onClick = { choose(folder); open = false },
-                                trailingIcon = { if (scope == folder) Icon(Icons.Default.Check, "Selected") })
+                            DropdownMenuItem(text = { Text(folder) }, onClick = { choose(pathScope(folder)); open = false },
+                                trailingIcon = { if (scope == pathScope(folder)) Icon(Icons.Default.Check, "Selected") })
                         }
                     }
                 }
@@ -3388,10 +3388,10 @@ private fun ExpressiveSettings(
                         }
                     }
                     if (page == SettingsSection.REVIEW) item {
-                        val reviewFolders = remember(state.songs) { state.songs.map(SongRef::folderName).distinct().sorted() }
+                        val reviewFolders = remember(state.songs) { state.songs.map { it.folderKey }.distinct().sorted() }
                         val reviewCandidates = remember(state.songs, state.decisions, reviewScope) {
                             if (reviewScope == null) remaining else state.songs.count { song ->
-                                song.uri !in state.decisions && song.folderName == reviewScope
+                                song.uri !in state.decisions && song.inReviewScope(reviewScope)
                             }
                         }
                         SettingsPanel("Choose your music") {

@@ -35,6 +35,12 @@ class AppBackupManager(
                 zip.putNextEntry(ZipEntry("state.json"))
                 zip.write(state.toByteArray())
                 zip.closeEntry()
+                // Imported lyrics live only in app storage; without this they were lost on restore.
+                LyricsRepository(context).exportAll().forEach { (name, bytes) ->
+                    zip.putNextEntry(ZipEntry("lyrics/$name"))
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
             }
         } ?: error("Could not open the backup destination")
     }
@@ -48,6 +54,7 @@ class AppBackupManager(
     suspend fun restore(source: Uri, saveState: suspend (PersistedState) -> Unit): PersistedState {
         var manifestText: String? = null
         var stateText: String? = null
+        val lyrics = mutableMapOf<String, ByteArray>()
         context.contentResolver.openInputStream(source)?.use { input ->
             ZipInputStream(BufferedInputStream(input)).use { zip ->
                 var entry = zip.nextEntry
@@ -55,6 +62,7 @@ class AppBackupManager(
                     when (entry.name) {
                         "manifest.json" -> manifestText = zip.readBytes().toString(Charsets.UTF_8)
                         "state.json" -> stateText = zip.readBytes().toString(Charsets.UTF_8)
+                        else -> if (entry.name.startsWith("lyrics/")) lyrics[entry.name.removePrefix("lyrics/")] = zip.readBytes()
                     }
                     zip.closeEntry()
                     entry = zip.nextEntry
@@ -71,15 +79,36 @@ class AppBackupManager(
         val events = buildList {
             repeat(eventsJson.length()) { index -> eventsJson.optJSONObject(index)?.toPlayEvent()?.let(::add) }
         }
-        manifest.optJSONObject("playback")?.toPlaybackPreferences()?.let(PlaybackPreferencesStore(context)::save)
-        database.withTransaction {
-            saveState(restored)
-            database.libraryDao().clearPlayEvents()
-            if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
-            // Restored events use the backup's IDs, like the restored state. The next scan matches both.
-            restored.mediaStoreVersion?.let { database.libraryDao().putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
-                ?: database.libraryDao().deleteMarker(PLAY_EVENTS_MEDIA_STORE_MARKER)
-            database.libraryDao().putMarker(AppMarkerEntity("last_explicit_restore", System.currentTimeMillis().toString()))
+        val preferencesStore = PlaybackPreferencesStore(context)
+        val preferences = manifest.optJSONObject("playback")?.toPlaybackPreferences()
+        val localPreferences = preferencesStore.load()
+        // Written aside under the backup's keys. The post-restore scan moves only these to the
+        // matched songs (see LyricsRepository.followMatches); this device's own files are kept.
+        val stagedLyrics = LyricsRepository(context).stageRestore(lyrics)
+        var published = false
+        try {
+            database.withTransaction {
+                saveState(restored)
+                database.libraryDao().clearPlayEvents()
+                if (events.isNotEmpty()) database.libraryDao().addPlayEvents(events.map { it.copy(id = 0) })
+                // Restored events use the backup's IDs, like the restored state. The next scan matches both.
+                restored.mediaStoreVersion?.let { database.libraryDao().putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+                    ?: database.libraryDao().deleteMarker(PLAY_EVENTS_MEDIA_STORE_MARKER)
+                database.libraryDao().putMarker(AppMarkerEntity("last_explicit_restore", System.currentTimeMillis().toString()))
+                // Files and settings last, once the library is replaced: a failure here rolls Room back too.
+                published = true
+                stagedLyrics.publish()
+                preferences?.let(preferencesStore::save)
+            }
+        } catch (error: Throwable) {
+            // Room rolled back (or never committed); put the files and settings back to match it.
+            if (published) {
+                runCatching { stagedLyrics.rollback() }
+                runCatching { preferencesStore.save(localPreferences) }
+            }
+            throw error
+        } finally {
+            stagedLyrics.finish()
         }
         return restored
     }

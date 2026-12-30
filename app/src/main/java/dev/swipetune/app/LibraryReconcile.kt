@@ -20,7 +20,7 @@ internal fun reconcileLibrary(
 ): PersistedState {
     val old = if (idsTrusted(saved, mediaStoreVersion)) dropChangedReturns(saved, songs) else remapToScan(saved, songs)
     val validUris = songs.mapTo(hashSetOf(), SongRef::uri)
-    val scopedSongs = songs.filter { old.reviewFolderName == null || it.folderName == old.reviewFolderName }
+    val scopedSongs = songs.filter { it.inReviewScope(old.reviewFolderName) }
     val scopedUris = scopedSongs.mapTo(hashSetOf(), SongRef::uri)
     val reviewedPrefix = old.swipeOrder.take(old.swipeCursor).filter(validUris::contains)
     val remaining = old.swipeOrder.drop(old.swipeCursor)
@@ -140,6 +140,25 @@ internal fun remapToScan(old: PersistedState, scanned: List<SongRef>, remap: Uri
 /** Listening history follows its song. Events whose song can't be placed are dropped, not credited to another file. */
 internal fun remapPlayEvents(events: List<PlayEventEntity>, remap: UriRemap): List<PlayEventEntity> =
     events.mapNotNull { event -> remap.other(event.trackUri)?.let { if (it == event.trackUri) event else event.copy(trackUri = it) } }
+
+/**
+ * In-app edits are tied to one file version, so a remapped song would lose them. Move each
+ * edit to the song it now matches ([moved] holds only verified matches to another URI),
+ * re-stamped with that file's version ([stampOf]).
+ */
+internal fun carryEdits(
+    saved: List<SongRef>, scanned: List<SongRef>, moved: Map<String, String>, stampOf: (String) -> String?,
+): List<SongRef> {
+    val editedByTarget = saved.filter { it.edit != null && moved[it.uri].let { to -> to != null && to != it.uri } }
+        .associateBy { moved.getValue(it.uri) }
+    if (editedByTarget.isEmpty()) return scanned
+    return scanned.map { song ->
+        val prior = editedByTarget[song.uri]?.takeIf { song.edit == null } ?: return@map song
+        val stamp = stampOf(song.uri) ?: return@map song
+        song.copy(title = prior.title, artist = prior.artist, album = prior.album,
+            trackNumber = prior.trackNumber, discNumber = prior.discNumber, edit = prior.edit!!.copy(stamp = stamp))
+    }
+}
 
 /** Same database: an absent song that returns as a different file loses the data it left behind. */
 private fun dropChangedReturns(saved: PersistedState, scanned: List<SongRef>): PersistedState {

@@ -52,6 +52,7 @@ class PlaybackService : MediaLibraryService() {
     private var queueDirty = false
     private var widgetItem: MediaItem? = null
     private var fadeSeconds = 0
+    private var consecutiveErrors = 0
     private val persistPlayback = Runnable { persistPlaybackAsync() }
     private val persistPosition = object : Runnable {
         override fun run() {
@@ -98,9 +99,19 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                // A moved or undecodable file used to stop the whole queue. Skip it, but give up
+                // after a run of failures so a broken queue (e.g. storage removed) can't spin.
+                if (consecutiveErrors++ < MAX_CONSECUTIVE_SKIPS && player.hasNextMediaItem()) {
+                    player.seekToNextMediaItem()
+                    player.prepare()
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 handler.removeCallbacks(persistPosition)
                 if (isPlaying) {
+                    consecutiveErrors = 0
                     handler.postDelayed(persistPosition, 5_000)
                     if (historyTrackUri == null) beginHistory(player.currentMediaItem?.mediaId)
                     historyPlayingSinceMs = System.currentTimeMillis()
@@ -466,6 +477,7 @@ class PlaybackService : MediaLibraryService() {
         const val ACTION_NEXT = "dev.swipetune.app.NEXT"
         const val ACTION_PREVIOUS = "dev.swipetune.app.PREVIOUS"
         const val ROOT = "root"
+        private const val MAX_CONSECUTIVE_SKIPS = 5
         const val SONGS = "songs"
         const val ALBUMS = "albums"
         const val ARTISTS = "artists"

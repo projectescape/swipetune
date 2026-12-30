@@ -490,7 +490,7 @@ internal fun SongRef.toEntity(source: String, indexedAt: Long): TrackEntity = Tr
     albumTitle = album,
     albumKey = albumGroupKey,
     folderName = folderName,
-    folderPath = folderName,
+    folderPath = folderKey,
     genreDisplay = genre,
     durationMs = durationMs,
     trackNumber = trackNumber,
@@ -513,4 +513,6 @@ internal fun TrackEntity.toSongRef(): SongRef = SongRef(
     discNumber = discNumber,
     edit = editJson?.let { runCatching { SongEdit.read(JSONObject(it)) }.getOrNull() },
     albumArtist = albumArtist,
+    // Rows without a known path store the folder name there; a blank path means the same thing.
+    folderPath = folderPath.takeIf { it != folderName }.orEmpty(),
 )

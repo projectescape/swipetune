@@ -300,7 +300,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun prepareReview(folderName: String?) {
         val current = _state.value.toPersisted()
-        val candidates = current.songs.filter { folderName == null || it.folderName == folderName }
+        val candidates = current.songs.filter { it.inReviewScope(folderName) }
         val sameScope = current.reviewFolderName == folderName
         if (sameScope) {
             val valid = candidates.mapTo(hashSetOf(), SongRef::uri)
@@ -323,7 +323,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun clearReviewDecision(song: SongRef) {
         val current = _state.value.toPersisted()
         val nextDecisions = current.decisions - song.uri
-        val belongsToScope = current.reviewFolderName == null || song.folderName == current.reviewFolderName
+        val belongsToScope = song.inReviewScope(current.reviewFolderName)
         val reviewed = current.swipeOrder.take(current.swipeCursor).filterNot { it == song.uri }
         val pending = current.swipeOrder.drop(current.swipeCursor).filterNot { it == song.uri }
         saveAndShow(
@@ -1008,9 +1008,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
      * tracks table holds the details the next merge checks files against (see [PendingIndex]).
      */
     private suspend fun indexAfterSave(scan: MusicRepository.LibraryScan) {
-        if (!flushSaves()) return
         try {
-            withContext(Dispatchers.IO) { scan.index.commit() }
+            // Under the save lock, so no newer snapshot (one that removed a song) is saved before
+            // the index is written from this one.
+            withContext(Dispatchers.IO) {
+                saveLock.withLock {
+                    if (writePendingLocked()) scan.index.commit(persisted.songs.associateBy(SongRef::uri))
+                }
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -1056,18 +1061,42 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val old = _state.value
         if (scanLooksUnavailable(old.songs, songs)) throw LibraryUnavailable()
         val saved = old.toPersisted()
+        // Not while Room is unreadable: the merged state won't be saved, so nothing may move history or lyrics.
+        if (savesDisabled) return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
+        if (idsTrusted(saved, mediaStoreVersion)) {
+            followLyrics(null, firstMatch = false)
+            return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
+        }
+        // Saved URIs are being re-matched to this device's files: history, lyrics and edits follow them.
+        val remap = remapMapping(saved, songs)
         // Move listening history first: if this fails the state isn't saved, so the match runs again.
-        // Not while Room is unreadable: the merged state won't be saved either.
-        if (!savesDisabled && !idsTrusted(saved, mediaStoreVersion)) moveListeningHistory(remapMapping(saved, songs), mediaStoreVersion)
-        return reconcileLibrary(saved, songs, folderUri, mediaStoreVersion)
+        val firstMatch = moveListeningHistory(remap, mediaStoreVersion)
+        // Only verified matches carry a song's own data; nothing is moved onto an unchecked file.
+        val moved = remap.verified.filter { (from, to) -> from != to }
+        // Lyrics files aren't transactional: move them once per MediaStore database, like the
+        // history, so a retried merge can't shift them again along a chain (19 -> 20 -> 21).
+        followLyrics(remap.verified, firstMatch)
+        val carried = if (moved.isEmpty()) songs else withContext(Dispatchers.IO) {
+            carryEdits(saved.songs + saved.missingSongs, songs, moved, repository::editStamp)
+        }
+        return reconcileLibrary(saved, carried, folderUri, mediaStoreVersion)
     }
 
-    /** Applies the verified song matches to `play_events` once per MediaStore database, in one transaction. */
-    private suspend fun moveListeningHistory(remap: UriRemap, mediaStoreVersion: String?) {
+    /** See [LyricsRepository.followMatches]. A failure leaves the files where they were. */
+    private suspend fun followLyrics(verified: Map<String, String>?, firstMatch: Boolean) = withContext(Dispatchers.IO) {
+        runCatching { lyricsRepository.followMatches(verified, firstMatch) }
+            .onFailure { android.util.Log.w("SwipeTune", "Couldn't move lyrics after remap", it) }
+    }
+
+    /**
+     * Applies the verified song matches to `play_events` once per MediaStore database, in one
+     * transaction. Returns false when this database was already matched.
+     */
+    private suspend fun moveListeningHistory(remap: UriRemap, mediaStoreVersion: String?): Boolean {
         val dao = database.libraryDao()
-        database.withTransaction {
+        return database.withTransaction {
             // Already matched to this database: the state save after a previous match didn't complete.
-            if (mediaStoreVersion != null && dao.marker(PLAY_EVENTS_MEDIA_STORE_MARKER)?.value == mediaStoreVersion) return@withTransaction
+            if (mediaStoreVersion != null && dao.marker(PLAY_EVENTS_MEDIA_STORE_MARKER)?.value == mediaStoreVersion) return@withTransaction false
             val events = dao.playEventsOnce()
             val moved = remapPlayEvents(events, remap)
             if (moved != events) {
@@ -1076,6 +1105,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (moved.isNotEmpty()) dao.addPlayEvents(moved)
             }
             mediaStoreVersion?.let { dao.putMarker(AppMarkerEntity(PLAY_EVENTS_MEDIA_STORE_MARKER, it)) }
+            true
         }
     }
 

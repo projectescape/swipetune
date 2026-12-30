@@ -7,6 +7,7 @@
         <include domain="sharedpref" path="." />
         <!-- Library state lives in the database. Pre-Room JSON state only exists until its one-time import. -->
         <include domain="file" path="swipetune-state.json" />
+        <include domain="file" path="lyrics/" />
     </cloud-backup>
     <device-transfer>
         <include domain="database" path="swipetune.db" />
@@ -15,5 +16,6 @@
         <include domain="sharedpref" path="." />
         <!-- Library state lives in the database. Pre-Room JSON state only exists until its one-time import. -->
         <include domain="file" path="swipetune-state.json" />
+        <include domain="file" path="lyrics/" />
     </device-transfer>
 </data-extraction-rules>
