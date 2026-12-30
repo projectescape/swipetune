@@ -59,7 +59,10 @@ internal class BackupActions(
         val trackUri = state.value.nowPlayingUri ?: return
         scope.launch {
             runCatching { withContext(Dispatchers.IO) { lyricsRepository.import(trackUri, uri) } }
-                .onSuccess { lines -> state.update { it.copy(lyrics = lines, statusMessage = "Lyrics imported") } }
+                // The track can change while the file is read; only show lyrics on the song they belong to.
+                .onSuccess { lines ->
+                    state.update { if (it.nowPlayingUri == trackUri) it.copy(lyrics = lines, statusMessage = "Lyrics imported") else it.copy(statusMessage = "Lyrics imported") }
+                }
                 .onFailure { error -> state.update { it.copy(errorMessage = error.message ?: "Could not import lyrics") } }
         }
     }
