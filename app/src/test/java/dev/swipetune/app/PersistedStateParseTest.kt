@@ -82,3 +82,18 @@ class PersistedStateParseTest {
         assertEquals(emptyList<UserPlaylist>(), parsed.playlists)
     }
 }
+
+class MissingSongsStrictParseTest {
+    @org.junit.Test fun damagedMissingSongsAreRejected() {
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            parsePersistedState("""{"songs":[],"decisions":{},"missingSongs":[null]}""", strict = true)
+        }
+    }
+
+    @org.junit.Test fun missingSongsRoundTripThroughStrictParse() {
+        val state = parsePersistedState(
+            """{"songs":[],"decisions":{"u":"REJECTED"},"missingSongs":[{"uri":"u","fileName":"a.mp3"}]}""", strict = true,
+        )
+        org.junit.Assert.assertEquals(listOf("u"), state.missingSongs.map { it.uri })
+    }
+}

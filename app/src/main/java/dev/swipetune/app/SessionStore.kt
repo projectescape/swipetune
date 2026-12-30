@@ -31,58 +31,9 @@ class SessionStore(context: Context) {
     }
 
     fun save(state: PersistedState) {
-        val root = JSONObject().apply {
-            put("folderUri", state.folderUri ?: "")
-            put("songs", JSONArray().apply {
-                state.songs.forEach { song ->
-                    put(JSONObject().apply {
-                        put("uri", song.uri)
-                        put("fileName", song.fileName)
-                        put("title", song.title)
-                        put("artist", song.artist)
-                        put("album", song.album)
-                        put("folderName", song.folderName)
-                        put("genre", song.genre)
-                        put("durationMs", song.durationMs)
-                        put("discNumber", song.discNumber)
-                        put("trackNumber", song.trackNumber)
-                        song.edit?.let { put("edit", it.json()) }
-                    })
-                }
-            })
-            put("decisions", JSONObject().apply {
-                state.decisions.forEach { (uri, decision) -> put(uri, decision.name) }
-            })
-            put("swipeOrder", JSONArray(state.swipeOrder))
-            put("swipeCursor", state.swipeCursor)
-            put("history", JSONArray().apply {
-                state.history.forEach { entry ->
-                    put(JSONObject().put("uri", entry.uri).put("decision", entry.decision.name))
-                }
-            })
-            put("reviewFolderName", state.reviewFolderName ?: "")
-            put("favorites", JSONArray(state.favorites.toList()))
-            put("playlists", JSONArray().apply {
-                state.playlists.forEach { playlist ->
-                    put(
-                        JSONObject()
-                            .put("id", playlist.id)
-                            .put("name", playlist.name)
-                            .put("songs", JSONArray(playlist.songUris))
-                            .put("coverUri", playlist.coverUri ?: ""),
-                    )
-                }
-            })
-            put("themeMode", state.themeMode.name)
-            put("dynamicColor", state.dynamicColor)
-            put("artworkAtmosphere", state.artworkAtmosphere)
-            put("expressiveMotion", state.expressiveMotion)
-            put("albumSort", state.albumSort.name)
-            put("compactLibraryRows", state.compactLibraryRows)
-        }
         val output = file.startWrite()
         try {
-            output.write(root.toString().toByteArray(Charsets.UTF_8))
+            output.write(encodePersistedState(state).toByteArray(Charsets.UTF_8))
             file.finishWrite(output)
         } catch (error: Throwable) {
             file.failWrite(output)
@@ -111,6 +62,42 @@ class SessionStore(context: Context) {
         return parsed
     }
 }
+
+internal fun encodePersistedState(state: PersistedState): String = JSONObject().apply {
+    put("folderUri", state.folderUri ?: "")
+    put("songs", state.songs.toJson())
+    put("missingSongs", state.missingSongs.toJson())
+    put("decisions", JSONObject().apply {
+        state.decisions.forEach { (uri, decision) -> put(uri, decision.name) }
+    })
+    put("swipeOrder", JSONArray(state.swipeOrder))
+    put("swipeCursor", state.swipeCursor)
+    put("history", JSONArray().apply {
+        state.history.forEach { entry ->
+            put(JSONObject().put("uri", entry.uri).put("decision", entry.decision.name))
+        }
+    })
+    put("reviewFolderName", state.reviewFolderName ?: "")
+    put("favorites", JSONArray(state.favorites.toList()))
+    put("playlists", JSONArray().apply {
+        state.playlists.forEach { playlist ->
+            put(
+                JSONObject()
+                    .put("id", playlist.id)
+                    .put("name", playlist.name)
+                    .put("songs", JSONArray(playlist.songUris))
+                    .put("coverUri", playlist.coverUri ?: ""),
+            )
+        }
+    })
+    put("themeMode", state.themeMode.name)
+    put("dynamicColor", state.dynamicColor)
+    put("artworkAtmosphere", state.artworkAtmosphere)
+    put("expressiveMotion", state.expressiveMotion)
+    put("albumSort", state.albumSort.name)
+    put("mediaStoreVersion", state.mediaStoreVersion ?: "")
+    put("compactLibraryRows", state.compactLibraryRows)
+}.toString()
 
 internal fun parsePersistedState(text: String, strict: Boolean = false): PersistedState {
     val root = JSONObject(text)
@@ -141,7 +128,27 @@ internal fun parsePersistedState(text: String, strict: Boolean = false): Persist
         expressiveMotion = root.optBoolean("expressiveMotion", true),
         albumSort = AlbumSort.entries.firstOrNull { it.name == root.optString("albumSort") } ?: AlbumSort.TRACK,
         compactLibraryRows = root.optBoolean("compactLibraryRows", false),
+        mediaStoreVersion = root.optString("mediaStoreVersion").takeIf(String::isNotBlank),
+        missingSongs = root.optJSONArray("missingSongs").toSongList(),
     )
+}
+
+private fun List<SongRef>.toJson() = JSONArray().apply {
+    forEach { song ->
+        put(JSONObject().apply {
+            put("uri", song.uri)
+            put("fileName", song.fileName)
+            put("title", song.title)
+            put("artist", song.artist)
+            put("album", song.album)
+            put("folderName", song.folderName)
+            put("genre", song.genre)
+            put("durationMs", song.durationMs)
+            put("discNumber", song.discNumber)
+            put("trackNumber", song.trackNumber)
+            song.edit?.let { put("edit", it.json()) }
+        })
+    }
 }
 
 /**
@@ -156,6 +163,14 @@ private fun validateStrict(root: JSONObject) {
         val song = songs.opt(index) as? JSONObject
         require(song != null && song.opt("uri").isNonBlankString() && song.opt("fileName") is String) {
             "Song ${index + 1} in this file is damaged"
+        }
+    }
+    root.optionalArray("missingSongs")?.let { missing ->
+        repeat(missing.length()) { index ->
+            val song = missing.opt(index) as? JSONObject
+            require(song != null && song.opt("uri").isNonBlankString() && song.opt("fileName") is String) {
+                "A saved song in this file is damaged"
+            }
         }
     }
     decisions.keys().forEach { uri ->
