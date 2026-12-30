@@ -268,7 +268,10 @@ class PlaybackService : MediaLibraryService() {
             val all = when {
                 parentId == ROOT -> rootFolders()
                 parentId == SONGS -> libraryDao.tracks().map(::playable)
-                parentId == ALBUMS -> libraryDao.albumsOnce().map { folder("album:${it.albumKey}", it.title, MediaMetadata.MEDIA_TYPE_ALBUM) }
+                parentId == ALBUMS -> libraryDao.albumsOnce().map {
+                    // Same-titled albums by different artists are only told apart by their credit.
+                    folder("album:${it.albumKey}", it.title, MediaMetadata.MEDIA_TYPE_ALBUM, artist = it.artist)
+                }
                 parentId == ARTISTS -> libraryDao.artistsOnce().map { folder("artist:${it.artist}", it.artist, MediaMetadata.MEDIA_TYPE_ARTIST) }
                 parentId == GENRES -> libraryDao.genresOnce().map { folder("genre:${it.genre}", it.genre, MediaMetadata.MEDIA_TYPE_GENRE) }
                 parentId == FOLDERS -> libraryDao.foldersOnce().map { folder("folder:${it.folderPath}", it.folderName, MediaMetadata.MEDIA_TYPE_FOLDER_MIXED) }
@@ -330,11 +333,14 @@ class PlaybackService : MediaLibraryService() {
         )
     }
 
-    private fun folder(id: String, title: String, mediaType: Int): MediaItem = MediaItem.Builder()
+    private fun folder(id: String, title: String, mediaType: Int, artist: String? = null): MediaItem = MediaItem.Builder()
         .setMediaId(id)
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title)
+                .setArtist(artist)
+                .setAlbumArtist(artist)
+                .setSubtitle(artist)
                 .setIsBrowsable(true)
                 .setIsPlayable(false)
                 .setMediaType(mediaType)

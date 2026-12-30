@@ -720,7 +720,7 @@ private fun ExpressiveLibrary(
                 val selectedSongs = collectionName?.let(collectionGroups::get)
                 if (collectionName != null && selectedSongs != null) {
                     CollectionDetail(
-                        name = collectionName,
+                        name = if (libraryView == LibraryView.ALBUMS) selectedSongs.first().album else collectionName,
                         songs = selectedSongs,
                         isAlbum = libraryView == LibraryView.ALBUMS,
                         state = state,
@@ -825,7 +825,7 @@ private fun rememberLibrarySongs(
 @Composable
 private fun rememberGroups(songs: List<SongRef>, view: LibraryView) = remember(songs, view) {
     when (view) {
-        LibraryView.ALBUMS -> songs.groupBy(SongRef::album)
+        LibraryView.ALBUMS -> songs.groupBy { it.albumGroupKey }
         LibraryView.ARTISTS -> songs.groupBy(SongRef::artist)
         LibraryView.GENRES -> songs.groupBy(SongRef::genre)
         LibraryView.FOLDERS -> songs.groupBy(SongRef::folderName)
@@ -1469,12 +1469,13 @@ private fun AlbumGrid(
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        gridItems(entries, key = { it.key }) { (name, tracks) ->
+        gridItems(entries, key = { it.key }) { (key, tracks) ->
             val first = tracks.first()
+            val name = first.album
             val artist = remember(tracks) {
-                if (tracks.all { it.artist == first.artist }) first.artist else "Various artists"
+                first.albumArtist.ifBlank { if (tracks.all { it.artist == first.artist }) first.artist else "Various artists" }
             }
-            Column(Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClickLabel = "Open $name") { onOpen(name) }) {
+            Column(Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClickLabel = "Open $name") { onOpen(key) }) {
                 Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
                     LibraryArtwork(first, viewModel, Modifier.fillMaxSize(), RoundedCornerShape(20.dp), Icons.Default.Album, large = true)
                     FilledIconButton(onClick = { viewModel.playCollection(tracks) },
@@ -1577,7 +1578,7 @@ private fun RelatedMusicSheet(
 ) {
     // Browse the full local collection, even when playback started from filtered search results.
     val songs = remember(state.songs, state.decisions, name, isAlbum, state.albumSort) {
-        val related = state.visibleSongs.filter { if (isAlbum) it.album == name else it.artist == name }
+        val related = state.visibleSongs.filter { if (isAlbum) it.albumGroupKey == name else it.artist == name }
         librarySongsForView(related, emptySet(), emptyList(), "", LibrarySort.TITLE,
             if (isAlbum) LibraryView.ALBUMS else LibraryView.ARTISTS, state.albumSort)
     }
@@ -1586,7 +1587,7 @@ private fun RelatedMusicSheet(
         return
     }
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        CollectionDetail(name, songs, isAlbum, state, viewModel, close,
+        CollectionDetail(if (isAlbum) songs.first().album else name, songs, isAlbum, state, viewModel, close,
             Modifier.fillMaxWidth().heightIn(max = windowSize().height * .82f), fromPlayer = true)
     }
 }
@@ -2895,7 +2896,7 @@ private fun FullPlayerOverlay(
                                     onClick = { showPlayerMenu = false; viewModel.improvements.details(song) })
                                 if (song.album.isNotBlank() && !song.album.equals("Unknown album", true)) {
                                     DropdownMenuItem(text = { Text("View album") }, leadingIcon = { Icon(Icons.Default.Album, null) },
-                                        onClick = { showPlayerMenu = false; relatedAlbum = song.album })
+                                        onClick = { showPlayerMenu = false; relatedAlbum = song.albumGroupKey })
                                 }
                                 if (song.artist.isNotBlank() && !song.artist.equals("Unknown artist", true)) {
                                     DropdownMenuItem(text = { Text("More by this artist") }, leadingIcon = { Icon(Icons.Default.Person, null) },
